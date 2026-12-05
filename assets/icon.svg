@@ -1,4 +1,163 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">F</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Base squircle background: deep indigo-obsidian to rich violet -->
+    <linearGradient id="bg-grad" x1="12%" y1="4%" x2="88%" y2="96%">
+      <stop offset="0%" stop-color="#4A2B9B"/>
+      <stop offset="48%" stop-color="#271952"/>
+      <stop offset="100%" stop-color="#130E29"/>
+    </linearGradient>
+
+    <!-- Soft ambient glow behind the folio -->
+    <radialGradient id="ambient-glow" cx="50%" cy="42%" r="48%">
+      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#7C3AED" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Top inner specular rim -->
+    <linearGradient id="rim-grad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="35%" stop-color="#C4B5FD" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Back folder tab plate -->
+    <linearGradient id="back-folder" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#5B21B6"/>
+    </linearGradient>
+
+    <!-- Middle frosted sheet -->
+    <linearGradient id="mid-sheet" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#DDD6FE"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+
+    <!-- Front tactile folio cover -->
+    <linearGradient id="front-folio" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#F5F3FF"/>
+      <stop offset="100%" stop-color="#E2DCF8"/>
+    </linearGradient>
+
+    <!-- Left pane / spine accent -->
+    <linearGradient id="pane-left" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#4F46E5"/>
+    </linearGradient>
+
+    <!-- Subtle right-pane glass surface -->
+    <linearGradient id="pane-right" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#EDE9FE" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#DDD6FE" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <!-- Accent bookmark pill -->
+    <linearGradient id="accent-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+
+    <!-- Drop shadow for folio stack -->
+    <filter id="stack-shadow" x="-16%" y="-12%" width="132%" height="136%">
+      <feDropShadow dx="0" dy="26" stdDeviation="24" flood-color="#090518" flood-opacity="0.58"/>
+    </filter>
+
+    <!-- Crisp inner layer shadow -->
+    <filter id="sheet-shadow" x="-12%" y="-12%" width="124%" height="130%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#1E1042" flood-opacity="0.34"/>
+    </filter>
+
+    <!-- Squircle clip -->
+    <clipPath id="squircle">
+      <rect x="0" y="0" width="1024" height="1024" rx="228" ry="228"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#squircle)">
+    <!-- Base surface -->
+    <rect width="1024" height="1024" fill="url(#bg-grad)"/>
+    <rect width="1024" height="1024" fill="url(#ambient-glow)"/>
+
+    <!-- Subtle top-light sheen -->
+    <ellipse cx="512" cy="80" rx="520" ry="220" fill="#C4B5FD" opacity="0.11"/>
+
+    <!-- Folio stack group -->
+    <g filter="url(#stack-shadow)">
+      <!-- 1. Back folder with macOS tab -->
+      <path d="M 212 248
+               C 212 214, 238 188, 272 188
+               L 414 188
+               C 442 188, 464 202, 480 222
+               L 504 250
+               C 514 262, 528 268, 544 268
+               L 752 268
+               C 786 268, 812 294, 812 328
+               L 812 738
+               C 812 772, 786 798, 752 798
+               L 272 798
+               C 238 798, 212 772, 212 738 Z"
+            fill="url(#back-folder)"/>
+      <!-- Subtle top rim on back folder -->
+      <path d="M 272 191 L 414 191 C 440 191, 461 204, 477 224 L 501 252 C 512 265, 527 271, 544 271 L 752 271 C 784 271, 809 296, 809 328"
+            fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="5" stroke-linecap="round"/>
+
+      <!-- 2. Middle staged sheet (peeking cleanly above front folio) -->
+      <g filter="url(#sheet-shadow)">
+        <rect x="242" y="294" width="540" height="460" rx="46" ry="46" fill="url(#mid-sheet)"/>
+        <rect x="244.5" y="296.5" width="535" height="455" rx="43.5" ry="43.5"
+              fill="none" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="4"/>
+      </g>
+
+      <!-- 3. Front sculpted Folio card -->
+      <g filter="url(#sheet-shadow)">
+        <rect x="196" y="346" width="632" height="482" rx="58" ry="58" fill="url(#front-folio)"/>
+        <!-- Crisp top highlight on front card -->
+        <rect x="199" y="349" width="626" height="476" rx="55" ry="55"
+              fill="none" stroke="#FFFFFF" stroke-opacity="0.88" stroke-width="5"/>
+
+        <!-- Inside front card: dual-pane workspace motif -->
+        <!-- Left pane (active violet pane with clean file rows) -->
+        <rect x="238" y="388" width="260" height="398" rx="34" ry="34" fill="url(#pane-left)"/>
+        <!-- Subtle inner highlight on left pane -->
+        <rect x="240.5" y="390.5" width="255" height="393" rx="31.5" ry="31.5"
+              fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4"/>
+
+        <!-- Active row highlight + crisp minimalist file lines in left pane -->
+        <rect x="266" y="424" width="204" height="58" rx="18" fill="#FFFFFF" fill-opacity="0.22"/>
+        <circle cx="296" cy="453" r="12" fill="url(#accent-bar)"/>
+        <rect x="322" y="445" width="122" height="16" rx="8" fill="#FFFFFF" fill-opacity="0.96"/>
+
+        <rect x="284" y="516" width="146" height="16" rx="8" fill="#FFFFFF" fill-opacity="0.52"/>
+        <rect x="284" y="562" width="112" height="16" rx="8" fill="#FFFFFF" fill-opacity="0.38"/>
+        <rect x="284" y="608" width="160" height="16" rx="8" fill="#FFFFFF" fill-opacity="0.38"/>
+        <rect x="284" y="654" width="96" height="16" rx="8" fill="#FFFFFF" fill-opacity="0.28"/>
+
+        <!-- Subtle staged-dot indicator at bottom of left pane -->
+        <rect x="284" y="724" width="64" height="14" rx="7" fill="url(#accent-bar)" opacity="0.9"/>
+
+        <!-- Right pane (preview / second pane) -->
+        <rect x="522" y="388" width="264" height="398" rx="34" ry="34" fill="url(#pane-right)"/>
+        <rect x="524.5" y="390.5" width="259" height="393" rx="31.5" ry="31.5"
+              fill="none" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="3"/>
+
+        <!-- Preview card inside right pane -->
+        <rect x="550" y="420" width="208" height="156" rx="22" fill="#FFFFFF" fill-opacity="0.92"/>
+        <!-- Subtle geometric preview glyph (code/doc lines inside preview) -->
+        <rect x="576" y="452" width="84" height="14" rx="7" fill="#7C3AED" fill-opacity="0.78"/>
+        <rect x="576" y="484" width="152" height="14" rx="7" fill="#A78BFA" fill-opacity="0.55"/>
+        <rect x="576" y="516" width="118" height="14" rx="7" fill="#C4B5FD" fill-opacity="0.72"/>
+
+        <!-- Metadata rows below preview -->
+        <rect x="554" y="608" width="148" height="16" rx="8" fill="#6D28D9" fill-opacity="0.48"/>
+        <rect x="554" y="648" width="194" height="14" rx="7" fill="#7C3AED" fill-opacity="0.28"/>
+        <rect x="554" y="684" width="124" height="14" rx="7" fill="#7C3AED" fill-opacity="0.22"/>
+        <rect x="554" y="724" width="88" height="14" rx="7" fill="#7C3AED" fill-opacity="0.22"/>
+      </g>
+    </g>
+
+    <!-- Outer squircle inner-bevel rim -->
+    <rect x="4" y="4" width="1016" height="1016" rx="224" ry="224"
+          fill="none" stroke="url(#rim-grad)" stroke-width="8"/>
+  </g>
 </svg>
