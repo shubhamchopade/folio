@@ -7,5 +7,7 @@ let package = Package(name: "Folio", platforms: [.macOS(.v14)], products: [
     .target(name: "FolioCore"),
     .target(name: "FolioUI", dependencies: ["FolioCore"]),
     .executableTarget(name: "FolioApp", dependencies: ["FolioUI"]),
-    .executableTarget(name: "FolioCoreTests", dependencies: ["FolioCore"], path: "Tests/FolioCoreTests")
+    .executableTarget(name: "FolioCoreTests", dependencies: ["FolioCore"], path: "Tests/FolioCoreTests"),
+    .testTarget(name: "FolioSpecTests", dependencies: ["FolioCoreTests", "FolioCore"]),
+    .executableTarget(name: "FolioWindowTests", dependencies: ["FolioCore", "FolioUI"], path: "Tests/FolioWindowTests")
 ])
