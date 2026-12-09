@@ -4,6 +4,31 @@
 
 Folio is a native macOS file manager for macOS 14 and later. It opens with one file pane and a preview on the right. Use **⌘K** for the command palette, including quad-pane layouts, sidebar favorites, and named workspaces. Workspaces restore tabs, pane sizes, selections, and scroll positions. Open **Developer Projects** in the sidebar to find local workspaces automatically.
 
+![Folio file browser with live Markdown preview](assets/screenshots/browser-markdown.png)
+
+## Product tour
+
+### Multi-pane workspaces & saved layouts
+Split vertically or horizontally (`⌘\` / `⇧⌘\`), drag files directly between panes, and save named workspaces that restore tabs, pane proportions, selections, and scroll positions.
+
+![Dual-pane workspace with live preview](assets/screenshots/split-workspace.png)
+
+### Structured data & archive previews
+Inspect CSV, TSV, JSON, Parquet, and SQLite files directly as interactive tables, and browse or selectively extract ZIP, TAR, and TAR.GZ archives without leaving the preview pane.
+
+| Tabular data preview | Archive browser |
+| --- | --- |
+| ![CSV tabular preview in Folio](assets/screenshots/tabular-preview.png) | ![ZIP archive contents browser in Folio](assets/screenshots/archive-browser.png) |
+
+### Disk usage & folder comparison
+Visualize folder sizes with an interactive treemap and compare two folders side by side by path, size, modification date, or full byte-level verification.
+
+| Disk usage treemap | Compare Folders |
+| --- | --- |
+| ![Disk usage treemap and folder inspector](assets/screenshots/disk-usage.png) | ![Compare Folders diff view](assets/screenshots/compare-folders.png) |
+
+## Features
+
 Folio looks for T3 Code, Codex, Claude Code, OpenCode, Copilot CLI, Gemini CLI, VS Code (including Insiders), Cursor, Windsurf, and VSCodium projects. It also scans common development folders for Git checkouts. Use the folder menu to scan another location or the source filter to narrow the project list.
 
 Developer Projects groups linked worktrees and shows Git changes, the latest session, and TCP listeners associated with each checkout. Select a session to open its checkout or resume a supported CLI session in the project terminal.
