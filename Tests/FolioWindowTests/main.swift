@@ -5,8 +5,10 @@ import Quartz
 import SQLite3
 import SwiftUI
 import Vision
+import WebKit
 
 UserDefaults.standard.removeObject(forKey: "defaultView")
+UserDefaults.standard.removeObject(forKey: "defaultSort")
 UserDefaults.standard.removeObject(forKey: "showFilePreview")
 let originalShowHidden = UserDefaults.standard.object(forKey: "showHidden")
 UserDefaults.standard.set(false, forKey: "showHidden")
@@ -28,12 +30,13 @@ window.makeKeyAndOrderFront(nil)
 @MainActor func descendants(_ view: NSView) -> [NSView] {
   [view] + view.subviews.flatMap(descendants)
 }
-@MainActor func waitUntil(_ predicate: () -> Bool) async -> Bool {
-  let deadline = ContinuousClock.now + .seconds(4)
-  while !predicate() && ContinuousClock.now < deadline {
-    try? await Task.sleep(for: .milliseconds(25))
-  }
-  return predicate()
+@MainActor func waitUntil(_ predicate: () -> Bool, timeout: Duration = .seconds(10)) async -> Bool {
+  let deadline = ContinuousClock.now + timeout
+  repeat {
+    try? await Task.sleep(for: .milliseconds(40))
+    if predicate() { return true }
+  } while ContinuousClock.now < deadline
+  return false
 }
 @MainActor func showsText(_ text: String..., in window: NSWindow) -> Bool {
   guard let view = window.contentView,
@@ -48,12 +51,232 @@ window.makeKeyAndOrderFront(nil)
   let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
   return text.allSatisfy { expected in lines.contains { $0.contains(expected) } }
 }
+@MainActor func capture(_ name: String, from window: NSWindow) throws {
+  guard let path = ProcessInfo.processInfo.environment["FOLIO_TEST_CAPTURES"],
+    let content = window.contentView,
+    let image = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { return }
+  content.cacheDisplay(in: content.bounds, to: image)
+  let folder = URL(fileURLWithPath: path, isDirectory: true)
+  try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+  try image.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent(name + ".png"))
+}
 @MainActor func secondaryClick(in view: NSView, at point: NSPoint) -> NSEvent {
   NSEvent.mouseEvent(
     with: .rightMouseDown, location: view.convert(point, to: nil), modifierFlags: [],
     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: view.window!.windowNumber,
     context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
 }
+@MainActor func checkDeliveryPreviews() async throws {
+  let fm = FileManager.default
+  let files = fixture.appending(path: "Preview Fixtures")
+  try fm.createDirectory(at: files, withIntermediateDirectories: false)
+  let dataFile = files.appendingPathComponent("sample.csv")
+  try Data("Item,Status\nBudget,Reviewed\n".utf8).write(to: dataFile)
+  let receipt = fixture.appendingPathComponent("receipt.txt")
+  try Data("Archive member".utf8).write(to: receipt)
+  let builtArchive = try Archive.prepare([receipt])
+  defer { try? fm.removeItem(at: builtArchive.deletingLastPathComponent()) }
+  try fm.moveItem(at: builtArchive, to: files.appendingPathComponent("delivery.zip"))
+
+  let previewWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 660),
+    styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+  previewWindow.isReleasedWhenClosed = false
+  previewWindow.contentViewController = NSHostingController(rootView: Browser(initialFolder: files, transferQueue: queue))
+  previewWindow.setContentSize(NSSize(width: 1040, height: 660))
+  previewWindow.makeKeyAndOrderFront(nil)
+  defer {
+    previewWindow.close()
+    try? fm.removeItem(at: files)
+    try? fm.removeItem(at: receipt)
+    window.makeKeyAndOrderFront(nil)
+  }
+  @MainActor func selectFile(_ name: String) -> Bool {
+    guard let content = previewWindow.contentView,
+      let list = descendants(content).compactMap({ $0 as? NSTableView }).first(where: {
+        $0.identifier?.rawValue == "folio-pane-0"
+      }) else { return false }
+    let column = list.column(withIdentifier: .init("Name"))
+    guard column >= 0, let row = (0..<list.numberOfRows).first(where: {
+      (list.view(atColumn: column, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue == name
+    }) else { return false }
+    if !list.selectedRowIndexes.contains(row) {
+      list.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+    }
+    return true
+  }
+  guard await waitUntil({ selectFile("sample.csv") }) else { exit(30) }
+  try await Task.sleep(for: .milliseconds(350))
+  guard await waitUntil({ showsText("Budget", "Reviewed", in: previewWindow) }, timeout: .seconds(12)) else {
+    try capture("table-failure", from: previewWindow)
+    print("Selecting CSV did not open the tabular preview")
+    exit(30)
+  }
+  try capture("table-preview", from: previewWindow)
+  guard await waitUntil({ selectFile("delivery.zip") }) else { exit(30) }
+  try await Task.sleep(for: .milliseconds(350))
+  guard await waitUntil({ showsText("Archive Contents", "receipt.txt", in: previewWindow) }, timeout: .seconds(12)) else {
+    try capture("archive-failure", from: previewWindow)
+    print("Selecting ZIP did not open the archive browser")
+    exit(30)
+  }
+  try capture("archive-preview", from: previewWindow)
+}
+@MainActor func key(
+  _ character: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = .command,
+  target: NSWindow = window, directTo responder: NSResponder? = nil
+) {
+  app.activate(ignoringOtherApps: true)
+  target.makeKeyAndOrderFront(nil)
+  let event = NSEvent.keyEvent(
+    with: .keyDown, location: .zero, modifierFlags: flags,
+    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
+    context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false,
+    keyCode: code)!
+  if let responder { responder.keyDown(with: event) }
+  else { app.postEvent(event, atStart: true) }
+}
+@MainActor func fileLists() -> [NSTableView] {
+  descendants(window.contentView!).compactMap { $0 as? NSTableView }.filter {
+    $0.tableColumns.contains { $0.title == "Modified" }
+  }
+}
+
+@MainActor func chooseCommand(_ title: String) async -> Bool {
+  key("k", 40)
+  guard await waitUntil({ window.attachedSheet?.firstResponder is NSTextView }),
+    let editor = window.attachedSheet?.firstResponder as? NSTextView else { return false }
+  editor.insertText(title, replacementRange: editor.selectedRange())
+  try? await Task.sleep(for: .milliseconds(150))
+  editor.insertNewline(nil)
+  return await waitUntil({ window.attachedSheet == nil })
+}
+
+@MainActor func checkWorkspaceAndComparison() async throws {
+  struct WorkspaceFixture: Encodable {
+    let tabs: [[URL]]
+    let selected = [0, 0, 0, 0]
+    let count = 2
+    let horizontal = false
+    let active = 0
+    let selections: [[[URL]]]
+    let offsets = [[150.0], [0.0], [0.0], [0.0]]
+    let splits = ["dual-columns": 0.42]
+  }
+  let left = fixture.appending(path: "Left Reference")
+  let right = fixture.appending(path: "Right Reference")
+  for folder in [left, right] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false) }
+  for row in 1...32 {
+    let text = String(format: "record-%02d.txt", row)
+    try Data([UInt8(row)]).write(to: left.appending(path: text))
+  }
+  try Data("Right folder".utf8).write(to: right.appending(path: "a-right-only.txt"))
+  let selected = left.appending(path: "record-24.txt")
+  let previousWorkspaces = UserDefaults.standard.data(forKey: "workspaces")
+  let saved = WorkspaceFixture(tabs: [[left], [right], [fixture], [fixture]],
+    selections: [[[selected]], [[]], [[]], [[]]])
+  UserDefaults.standard.set(try JSONEncoder().encode(["Release Fixture": saved]), forKey: "workspaces")
+  guard await chooseCommand("Release Fixture"), await waitUntil({
+    let primary = fileLists().first { $0.identifier?.rawValue == "folio-pane-0" }
+    let secondary = fileLists().first { $0.identifier?.rawValue == "folio-pane-1" }
+    let leftWidth = primary?.enclosingScrollView?.bounds.width ?? 0
+    let rightWidth = secondary?.enclosingScrollView?.bounds.width ?? 0
+    let proportion = leftWidth / max(1, leftWidth + rightWidth)
+    return primary?.numberOfRows == 32 && primary?.selectedRow == 23 && secondary?.numberOfRows == 1
+      && (primary?.enclosingScrollView?.contentView.bounds.minY ?? 0) > 100
+      && abs(proportion - 0.42) < 0.07
+  }) else {
+    try capture("workspace-failure", from: window)
+    print("Opening a saved workspace did not restore its pane sizes, selection, and scroll offset")
+    for pane in fileLists() {
+      print(pane.identifier?.rawValue ?? "", "rows", pane.numberOfRows, "selection", pane.selectedRow,
+        "offset", pane.enclosingScrollView?.contentView.bounds.minY ?? 0,
+        "width", pane.enclosingScrollView?.bounds.width ?? 0)
+    }
+    exit(30)
+  }
+  try capture("workspace-restored", from: window)
+  UserDefaults.standard.set(previousWorkspaces, forKey: "workspaces")
+  guard await chooseCommand("Compare Folders"),
+    await waitUntil({ showsText("Relative Path", "a-right-only.txt", in: window) }) else {
+    try capture("compare-failure", from: window)
+    print("Folder comparison did not use the restored pane folders")
+    exit(30)
+  }
+  try capture("compare-results", from: window)
+  print("Live workspace restoration and folder comparison passed")
+}
+
+@MainActor func checkLongNames() async throws {
+  // Long names in a narrow Name column must stay on one line with middle
+  // truncation (Finder-style), including rows carrying badge attachments
+  // (symlink here; iCloud-offline rows use the same code path).
+  let longNames = [
+    "ShubhamChopade 2023 W-2 unlocked.pdf",
+    "ShubhamChopade_GFPwhh31h4294 320255858010104202.pdf",
+    "Multiple Documents - 2026-05-04T144321.011.pdf",
+    "Screenshot 2026-08-30 at 4.52.15 PM.png",
+    "latest-affidavit-for-cignature_updated (1).pdf",
+    "latest-affidavit-for-cignature_updated.pdf",
+    "New Jersey Department of Health.pdf",
+  ]
+  let linkNames = [
+    "LinkedLongName 2023 W-2 unlocked copy.pdf",
+    "Another Linked Screenshot 2026-08-30 at 4.52 PM.png",
+    "Linked affidavit-for-cignature_updated_copy.pdf",
+  ]
+  for name in longNames {
+    try Data("x".utf8).write(to: fixture.appendingPathComponent(name))
+  }
+  for (index, name) in linkNames.enumerated() {
+    let target = fixture.appendingPathComponent("link-target-\(index).txt")
+    try Data("x".utf8).write(to: target)
+    try FileManager.default.createSymbolicLink(
+      at: fixture.appendingPathComponent(name), withDestinationURL: target)
+  }
+  defer {
+    for name in longNames + linkNames {
+      try? FileManager.default.removeItem(at: fixture.appendingPathComponent(name))
+    }
+    for index in linkNames.indices {
+      try? FileManager.default.removeItem(
+        at: fixture.appendingPathComponent("link-target-\(index).txt"))
+    }
+  }
+  let tables = descendants(window.contentView!).compactMap { $0 as? NSTableView }
+  guard let list = tables.first(where: { $0.tableColumns.contains { $0.title == "Modified" } }),
+    let nameColumn = list.tableColumn(withIdentifier: .init("Name"))
+  else { exit(31) }
+  guard await waitUntil({
+    list.numberOfRows == longNames.count + 2 * linkNames.count + 1
+  }) else {
+    print("Long-name fixture did not load (rows=\(list.numberOfRows))")
+    exit(31)
+  }
+  let originalWidth = nameColumn.width
+  nameColumn.width = 210
+  defer { nameColumn.width = originalWidth }
+  try await Task.sleep(for: .milliseconds(600))
+  let nameIndex = list.column(withIdentifier: .init("Name"))
+  for row in 0..<list.numberOfRows {
+    guard
+      let cell = list.view(atColumn: nameIndex, row: row, makeIfNecessary: true) as? NSTableCellView,
+      let field = cell.textField
+    else { exit(31) }
+    guard field.lineBreakMode == .byTruncatingMiddle, field.maximumNumberOfLines == 1,
+      field.frame.height <= list.rowHeight, field.intrinsicContentSize.height <= list.rowHeight
+    else {
+      print(
+        "Long name wrapped or tail-truncated in row \(row): \(field.stringValue) "
+          + "frame=\(field.frame) intrinsic=\(field.intrinsicContentSize) rowHeight=\(list.rowHeight) "
+          + "lineBreak=\(field.lineBreakMode.rawValue) maxLines=\(field.maximumNumberOfLines)")
+      try? capture("long-names-failure", from: window)
+      exit(31)
+    }
+  }
+  try? capture("long-names", from: window)
+  print("Long filenames stay single-line with middle truncation")
+}
+
 Task { @MainActor in
   try await Task.sleep(for: .seconds(1))
   let tables = descendants(window.contentView!).compactMap { $0 as? NSTableView }
@@ -63,10 +286,36 @@ Task { @MainActor in
     print("Missing file list")
     exit(1)
   }
+  if ProcessInfo.processInfo.environment["FOLIO_TEST_PREVIEWS_ONLY"] == "1" {
+    try await checkDeliveryPreviews()
+    try FileManager.default.removeItem(at: fixture)
+    try? FileManager.default.removeItem(at: journalFolder)
+    print("Live CSV and archive previews passed")
+    exit(0)
+  }
+  if ProcessInfo.processInfo.environment["FOLIO_TEST_WORKSPACE_ONLY"] == "1" {
+    try await checkWorkspaceAndComparison()
+    try FileManager.default.removeItem(at: fixture)
+    try? FileManager.default.removeItem(at: journalFolder)
+    exit(0)
+  }
   guard let outline = files as? NSOutlineView else {
     print("File list is not an NSOutlineView")
     exit(1)
   }
+  let previewPane = { () -> NSView? in
+    var parent = files.superview
+    while let view = parent {
+      if let split = view as? NSSplitView, split.isVertical, split.arrangedSubviews.count == 2 {
+        return split.arrangedSubviews.last
+      }
+      parent = view.superview
+    }
+    return nil
+  }
+  guard let widthBeforePreview = previewPane()?.frame.width else { exit(29) }
+  try await checkLongNames()
+  guard await waitUntil({ files.numberOfRows == 1 }) else { exit(31) }
   let code = fixture.appendingPathComponent("compose.yml")
   let codeLines = ["LeadingMarker: 123"] + Array(repeating: String(repeating: "abcdef", count: 30), count: 40)
   try Data(codeLines.joined(separator: "\n").utf8).write(to: code)
@@ -77,6 +326,12 @@ Task { @MainActor in
   } }
   guard await waitUntil({ codeView() != nil }), let editorView = codeView(),
     let codeScroll = editorView.enclosingScrollView, let previewBody = codeScroll.superview else { exit(28) }
+  guard await waitUntil({ (previewPane()?.frame.width ?? 0) > widthBeforePreview + 25 }),
+    let initialPreviewWidth = previewPane()?.frame.width
+  else {
+    print("Preview pane did not widen for the first file's long lines")
+    exit(29)
+  }
   let firstCharacter = editorView.firstRect(forCharacterRange: NSRange(location: 0, length: 1), actualRange: nil)
   let clip = codeScroll.contentView
   let visibleText = window.convertToScreen(clip.convert(clip.bounds, to: nil))
@@ -129,6 +384,76 @@ Task { @MainActor in
   try FileManager.default.removeItem(at: code)
   guard await waitUntil({ files.numberOfRows == 1 }) else { exit(28) }
   print("Code preview layout, scrolling and right-click actions passed")
+
+  let markdown = fixture.appendingPathComponent("example.Markdown")
+  let markdownSource = """
+    # Rendered heading
+
+    **Bold** and `inline code`.
+
+    | Column |
+    | --- |
+    | Cell |
+
+    ```swift
+    let answer = 42
+    ```
+
+    ![Local image](.preview.svg)
+
+    <script>document.body.textContent = 'Replaced content'</script>
+    """
+  let markdownImage = fixture.appendingPathComponent(".preview.svg")
+  try Data("""
+    <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12">
+      <rect width="12" height="12" fill="blue"/>
+    </svg>
+    """.utf8).write(to: markdownImage)
+  try Data(markdownSource.utf8).write(to: markdown)
+  guard await waitUntil({ files.numberOfRows == 2 }) else { exit(29) }
+  files.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+  let markdownWebView = { descendants(window.contentView!).compactMap { $0 as? WKWebView }.first }
+  let markdownPicker = {
+    descendants(window.contentView!).compactMap { $0 as? NSSegmentedControl }
+      .first { $0.label(forSegment: 0) == "Markdown Preview" && $0.label(forSegment: 1) == "Source" }
+  }
+  guard await waitUntil({
+    markdownWebView()?.url != nil && markdownWebView()?.isLoading == false && markdownPicker() != nil
+  }), let webView = markdownWebView(), let picker = markdownPicker() else {
+    print("Markdown file did not show the rendered preview and source options")
+    exit(29)
+  }
+  let renderedMarkdown = try? await webView.evaluateJavaScript("""
+    Boolean(document.querySelector('h1')?.textContent === 'Rendered heading' &&
+    document.querySelector('strong')?.textContent === 'Bold' &&
+    document.querySelector('td')?.textContent === 'Cell' &&
+    document.querySelector('pre code')?.textContent.includes('let answer = 42') &&
+    document.querySelector('img')?.naturalWidth === 12 &&
+    document.querySelector('script') === null)
+    """, in: nil, contentWorld: .defaultClient) as? Bool
+  guard renderedMarkdown == true else {
+    print("Markdown preview did not render the expected document structure and local image")
+    exit(29)
+  }
+  guard let markdownWidth = previewPane()?.frame.width,
+    abs(markdownWidth - initialPreviewWidth) < 2 else {
+    print("Switching from code to Markdown changed the preview pane width")
+    exit(29)
+  }
+  picker.selectedSegment = 1
+  if let action = picker.action { app.sendAction(action, to: picker.target, from: picker) }
+  guard await waitUntil({
+    descendants(window.contentView!).compactMap { $0 as? NSTextView }
+      .contains { $0.string == markdownSource }
+  }) else {
+    print("Markdown Source option did not return to the original text")
+    exit(29)
+  }
+  files.deselectAll(nil)
+  try FileManager.default.removeItem(at: markdown)
+  try FileManager.default.removeItem(at: markdownImage)
+  guard await waitUntil({ files.numberOfRows == 1 }) else { exit(29) }
+  print("Markdown preview rendering and source switching passed")
 
   let sub = fixture.appendingPathComponent("subfolder", isDirectory: true)
   try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
@@ -224,33 +549,45 @@ Task { @MainActor in
   print(
     "Live window displayed \(files.numberOfRows) rows in \(files.tableColumns.count) columns and retained selection"
   )
-  @MainActor func key(
-    _ character: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = .command,
-    target: NSWindow = window
-  ) {
-    app.activate(ignoringOtherApps: true)
-    target.makeKeyAndOrderFront(nil)
-    let event = NSEvent.keyEvent(
-      with: .keyDown, location: .zero, modifierFlags: flags,
-      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
-      context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false,
-      keyCode: code)!
-    app.postEvent(event, atStart: true)
-  }
-  @MainActor func fileLists() -> [NSTableView] {
-    descendants(window.contentView!).compactMap { $0 as? NSTableView }.filter {
-      $0.tableColumns.contains { $0.title == "Modified" }
-    }
-  }
   window.makeFirstResponder(files)
-  key(" ", 49, [])
+  // Exercise the AppKit file-list responder directly. The test runner is
+  // an accessory app and macOS may delay its activation under load.
+  key(" ", 49, [], directTo: files)
   guard await waitUntil({ QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared()?.isVisible == true &&
     QLPreviewPanel.shared()?.dataSource?.numberOfPreviewItems(in: QLPreviewPanel.shared()) == 1 })
   else {
-    print("Quick Look failed")
+    let panel = QLPreviewPanel.sharedPreviewPanelExists() ? QLPreviewPanel.shared() : nil
+    print("Quick Look failed. Main window key \(window.isKeyWindow), preview visible \(panel?.isVisible ?? false), preview items \(panel?.dataSource?.numberOfPreviewItems(in: panel) ?? 0)")
     exit(7)
   }
   QLPreviewPanel.shared()?.orderOut(nil)
+  guard await waitUntil({ QLPreviewPanel.shared()?.isVisible == false }) else { exit(7) }
+  let extra = fixture.appending(path: "zulu.txt")
+  try Data("Second preview".utf8).write(to: extra)
+  guard await waitUntil({ files.numberOfRows == 2 }) else { exit(7) }
+  files.selectRowIndexes(IndexSet(integersIn: 0..<2), byExtendingSelection: false)
+  window.makeFirstResponder(files)
+  guard await waitUntil({ files.selectedRowIndexes.count == 2 }) else { exit(7) }
+  key(" ", 49, [], directTo: files)
+  guard await waitUntil({
+    guard let panel = QLPreviewPanel.shared(), panel.isVisible, let source = panel.dataSource,
+      source.numberOfPreviewItems(in: panel) == 2 else { return false }
+    return source.previewPanel(panel, previewItemAt: 0)?.previewItemURL?.lastPathComponent == "example.txt"
+      && source.previewPanel(panel, previewItemAt: 1)?.previewItemURL?.lastPathComponent == "zulu.txt"
+  }) else {
+    let panel = QLPreviewPanel.shared()
+    print("Quick Look did not retain the selected files in visible sort order. Visible \(panel?.isVisible ?? false), selection \(files.selectedRowIndexes), preview count \(panel?.dataSource?.numberOfPreviewItems(in: panel) ?? 0)")
+    if let panel, let source = panel.dataSource {
+      print((0..<source.numberOfPreviewItems(in: panel)).compactMap {
+        source.previewPanel(panel, previewItemAt: $0)?.previewItemURL?.lastPathComponent
+      })
+    }
+    exit(7)
+  }
+  QLPreviewPanel.shared()?.orderOut(nil)
+  try FileManager.default.removeItem(at: extra)
+  guard await waitUntil({ files.numberOfRows == 1 }) else { exit(7) }
+  print("Quick Look opened both selected files in visible sort order")
   window.makeKeyAndOrderFront(nil)
   try await Task.sleep(for: .milliseconds(300))
   key("\\", 42)
@@ -259,9 +596,11 @@ Task { @MainActor in
     print("Split shortcut failed")
     exit(3)
   }
-  key("\t", 48, [])
+  guard let firstPane = fileLists().first(where: { $0.identifier?.rawValue == "folio-pane-0" }) else { exit(4) }
+  window.makeFirstResponder(firstPane)
+  key("\t", 48, [], directTo: firstPane)
   guard await waitUntil({ (window.firstResponder as? NSView)?.identifier?.rawValue == "folio-pane-1" }) else {
-    print("Pane focus failed")
+    print("Pane focus failed with responder \(String(describing: window.firstResponder))")
     exit(4)
   }
   key("t", 17)
@@ -325,6 +664,10 @@ Task { @MainActor in
   key("d", 2)
   guard await waitUntil({ window.attachedSheet != nil }), let preview = window.attachedSheet else {
     print("Duplicate job preview failed")
+    exit(13)
+  }
+  guard await waitUntil({ showsText("example copy.txt", in: preview) }) else {
+    print("Duplicate plan never resolved its destination")
     exit(13)
   }
   key("\r", 36, [], target: preview)
@@ -401,6 +744,50 @@ Task { @MainActor in
   UserDefaults.standard.set(savedProjectDirectory, forKey: "projectDirectory")
   UserDefaults.standard.set(originalShowHidden, forKey: "showHidden")
   print("Live Developer Projects automatic discovery and inline PDF preview passed")
+  key("i", 34)
+  guard await waitUntil({ window.attachedSheet != nil }), let info = window.attachedSheet,
+    await waitUntil({ showsText("Finder Tags", in: info) })
+  else {
+    print("Get Info shortcut did not show Finder tags for a project file")
+    exit(21)
+  }
+  key("\u{1b}", 53, [], target: info)
+  guard await waitUntil({ window.attachedSheet == nil }) else { exit(21) }
+  key("k", 40)
+  guard await waitUntil({ window.attachedSheet?.firstResponder is NSTextView }),
+    let searchEditor = window.attachedSheet?.firstResponder as? NSTextView else { exit(22) }
+  searchEditor.insertText("New Saved Search", replacementRange: searchEditor.selectedRange())
+  try await Task.sleep(for: .milliseconds(150))
+  searchEditor.insertNewline(nil)
+  guard await waitUntil({
+    if let sheet = window.attachedSheet { return showsText("Finder tag", "Modified", in: sheet) }
+    return false
+  }) else {
+    print("Command palette did not open Saved Search filters")
+    exit(22)
+  }
+  print("Project file Get Info and Saved Search editor passed")
+  if let sheet = window.attachedSheet {
+    try capture("saved-search", from: sheet)
+    key("\u{1b}", 53, [], target: sheet)
+  }
+  guard await waitUntil({ window.attachedSheet == nil }) else { exit(30) }
+
+  guard await chooseCommand("Files"), await waitUntil({ fileLists().count == 4 }),
+    await chooseCommand("Single Pane"), await waitUntil({ fileLists().count == 1 }) else {
+    print("Couldn’t return to the one-pane file browser")
+    exit(30)
+  }
+  try await checkDeliveryPreviews()
+  guard await chooseCommand("Compare Folders"),
+    await waitUntil({ showsText("Choose a Second Folder", in: window) }) else {
+    print("Compare Folders did not open from the command palette")
+    exit(30)
+  }
+  try capture("compare-empty", from: window)
+  guard await chooseCommand("Files"), await waitUntil({ fileLists().count == 1 }) else { exit(30) }
+
+  try await checkWorkspaceAndComparison()
   try FileManager.default.removeItem(at: fixture)
   exit(0)
 }

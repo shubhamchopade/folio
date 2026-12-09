@@ -30,7 +30,7 @@ private final class FileMenuItem: NSMenuItem {
   @objc private func invoke() { execute() }
 }
 
-private final class FileList: NSOutlineView {
+private final class FileList: NSOutlineView, FileSelectionPreviewing {
   private var marquee: NSRect?
   override func mouseDown(with event: NSEvent) {
     let origin = convert(event.locationInWindow, from: nil)
@@ -79,13 +79,28 @@ private final class FileList: NSOutlineView {
     let entries = selectedRowIndexes.compactMap { (item(atRow: $0) as? FileTreeNode)?.entry }
     return fileContextMenu(contextCommands(entries))
   }
+  var clearDrop: () -> Void = {}
+  override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+    super.draggingExited(sender)
+    clearDrop()
+  }
+  override func draggingEnded(_ sender: any NSDraggingInfo) {
+    super.draggingEnded(sender)
+    clearDrop()
+  }
   var rename: () -> Void = {}
-  var preview: () -> Void = {}
+  var preview: ([URL]) -> Void = { _ in }
   var nextPane: () -> Void = {}
+  func previewCurrentSelection() {
+    let urls = selectedRowIndexes.compactMap { (item(atRow: $0) as? FileTreeNode)?.entry.url }
+    preview(urls)
+  }
+
   override func keyDown(with event: NSEvent) {
     switch event.keyCode {
     case 36: rename()
-    case 49: preview()
+    case 49 where !event.isARepeat && event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty:
+      previewCurrentSelection()
     case 48: nextPane()
     default: super.keyDown(with: event)
     }
@@ -114,32 +129,43 @@ struct FileTable: NSViewRepresentable {
   let open: (Entry) -> Void
   let beginRename: () -> Void
   let rename: (URL, String?) -> Void
-  let preview: () -> Void
-  let nextPane: () -> Void
+  let preview: ([URL]) -> Void
+  let nextPane: (NSWindow?) -> Void
   let drop: ([URL], URL?, Bool) -> Void
   let contextCommands: ([Entry]) -> [PaletteItem]
+  var badges: [String: String] = [:]
+  var springOpen: (URL) -> Void = { _ in }
+  var dropFeedback: (String?) -> Void = { _ in }
+
+  var initialScroll: Double?
+  var scrollChanged: (Double) -> Void = { _ in }
 
   func makeCoordinator() -> Coordinator { Coordinator(self) }
   func makeNSView(context: Context) -> NSScrollView {
     let outline = FileList()
     outline.identifier = .init("folio-pane-" + String(index))
     let controller = context.coordinator
+    outline.clearDrop = { [weak controller] in controller?.clearDrop() }
     var nameColumn: NSTableColumn?
-    for (name, width) in [("Name", 280), ("Size", 80), ("Modified", 135), ("Kind", 95)] {
+    for (name, width, minWidth) in [
+      ("Name", 280, 140), ("Size", 85, 64), ("Modified", 185, 110), ("Kind", 95, 60),
+    ] {
       let column = NSTableColumn(identifier: .init(name))
       column.title = name
       column.width = CGFloat(width)
+      column.minWidth = CGFloat(minWidth)
       column.sortDescriptorPrototype = NSSortDescriptor(key: name, ascending: true)
       outline.addTableColumn(column)
       if name == "Name" { nameColumn = column }
     }
     outline.outlineTableColumn = nameColumn
+    outline.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
     outline.indentationPerLevel = 16
     outline.allowsMultipleSelection = true
     outline.usesAlternatingRowBackgroundColors = false
     outline.allowsTypeSelect = true
     outline.rowHeight = 25
-    outline.autosaveName = "Folio file list"
+    outline.autosaveName = "Folio file list v2"
     outline.autosaveTableColumns = true
     outline.dataSource = controller
     outline.delegate = controller
@@ -148,7 +174,7 @@ struct FileTable: NSViewRepresentable {
     outline.registerForDraggedTypes([.fileURL])
     outline.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
     outline.setDraggingSourceOperationMask(.copy, forLocal: false)
-    let scroll = NSScrollView()
+    let scroll = WorkspaceScrollView()
     scroll.hasVerticalScroller = true
     scroll.hasHorizontalScroller = true
     scroll.documentView = outline
@@ -160,13 +186,13 @@ struct FileTable: NSViewRepresentable {
     let folderChanged = c.folder != folder
     let hiddenChanged = c.hidden != hidden
     let sortChanged = c.parent.sortOrder != sortOrder || outline.sortDescriptors.isEmpty
-    let reload = folderChanged || hiddenChanged || sortChanged || c.source != entries || c.parent.cut != cut
+    let reload = folderChanged || hiddenChanged || sortChanged || c.source != entries || c.parent.cut != cut || c.parent.badges != badges
     c.parent = self
     c.folder = folder
     c.hidden = hidden
     outline.rename = beginRename
     outline.preview = preview
-    outline.nextPane = nextPane
+    outline.nextPane = { [weak outline] in nextPane(outline?.window) }
     outline.contextCommands = contextCommands
     c.updating = true
     defer { c.updating = false }
@@ -185,6 +211,8 @@ struct FileTable: NSViewRepresentable {
         c.reloadExpandedFolders(in: outline)
       }
     }
+    (scroll as? WorkspaceScrollView)?.updateWorkspacePosition(folder: folder,
+      initial: initialScroll, hasRows: !entries.isEmpty, record: scrollChanged)
     c.applySelection(selected, in: outline)
     if let editing, c.editing != editing, let row = c.row(for: editing, in: outline) {
       c.editing = editing
@@ -194,6 +222,8 @@ struct FileTable: NSViewRepresentable {
         (outline.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView)?
         .textField
       {
+        field.stringValue = editing.lastPathComponent
+        field.cell?.isScrollable = true
         field.isEditable = true
         outline.window?.makeFirstResponder(field)
         field.selectText(nil)
@@ -203,6 +233,8 @@ struct FileTable: NSViewRepresentable {
   @MainActor
   final class Coordinator: NSObject, NSOutlineViewDelegate, NSOutlineViewDataSource, NSTextFieldDelegate
   {
+    private let hover = FileDropHover()
+    func clearDrop() { hover.clear(parent.dropFeedback) }
     var parent: FileTable
     var folder: URL
     var hidden: Bool
@@ -234,22 +266,9 @@ struct FileTable: NSViewRepresentable {
       nodesByURL[key] = created
       return created
     }
-    private func compare(_ a: Entry, _ b: Entry, using sort: NSSortDescriptor?) -> Bool {
-      if a.folder != b.folder { return a.folder }
-      guard let sort else {
-        return a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent) == .orderedAscending
-      }
-      let order: ComparisonResult
-      switch sort.key {
-      case "Size": order = NSNumber(value: a.size ?? 0).compare(NSNumber(value: b.size ?? 0))
-      case "Modified": order = (a.modified ?? .distantPast).compare(b.modified ?? .distantPast)
-      case "Kind": order = a.url.pathExtension.localizedStandardCompare(b.url.pathExtension)
-      default: order = a.url.lastPathComponent.localizedStandardCompare(b.url.lastPathComponent)
-      }
-      return sort.ascending ? order == .orderedAscending : order == .orderedDescending
-    }
     private func sortNodes(_ nodes: inout [FileTreeNode], using sort: NSSortDescriptor?) {
-      nodes.sort { compare($0.entry, $1.entry, using: sort) }
+      let order = (sort?.ascending == false ? "-" : "") + (sort?.key ?? "Name")
+      nodes.sort { fileRowPrecedes($0.entry, $1.entry, order: order) }
       for node in nodes where node.children != nil {
         sortNodes(&node.children!, using: sort)
       }
@@ -381,8 +400,14 @@ struct FileTable: NSViewRepresentable {
       let isName = id.rawValue == "Name"
       if cell.textField == nil {
         cell.identifier = id
+        cell.clipsToBounds = true
         let field = NSTextField(labelWithString: "")
-        field.lineBreakMode = .byTruncatingMiddle
+        field.lineBreakMode = isName ? .byTruncatingMiddle : .byTruncatingTail
+        field.usesSingleLineMode = true
+        field.maximumNumberOfLines = 1
+        field.cell?.isScrollable = false
+        field.cell?.truncatesLastVisibleLine = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         field.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(field)
         cell.textField = field
@@ -402,19 +427,54 @@ struct FileTable: NSViewRepresentable {
         }
         NSLayoutConstraint.activate([
           field.leadingAnchor.constraint(equalTo: leading, constant: 4),
-          field.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
+          field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
           field.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
       }
       let entry = node.entry
       let label: String
+      var accessibilityLabel: String?
       switch id.rawValue {
       case "Name":
         label = entry.url.lastPathComponent
-        cell.imageView?.image =
-          entry.offline
-          ? NSImage(systemSymbolName: "icloud", accessibilityDescription: "Cloud placeholder")
-          : NSWorkspace.shared.icon(forFile: entry.url.path)
+        cell.imageView?.image = NSWorkspace.shared.icon(forFile: entry.url.path)
+        let link = (try? entry.url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+        let git = parent.badges[entry.url.standardizedFileURL.path]
+        let decorations = [
+          git,
+          entry.offline ? "icloud" : nil,
+          link ? "link" : nil,
+        ].compactMap { $0 }
+        if let field = cell.textField, !field.isEditable {
+          let paragraph = NSMutableParagraphStyle()
+          paragraph.lineBreakMode = .byTruncatingMiddle
+          let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .paragraphStyle: paragraph,
+          ]
+          let decorated = NSMutableAttributedString(string: label, attributes: baseAttributes)
+          for badge in decorations {
+            decorated.append(NSAttributedString(string: "  ", attributes: baseAttributes))
+            if let icon = ["icloud", "link"].contains(badge)
+              ? NSImage(systemSymbolName: badge, accessibilityDescription: badge == "link" ? "Symbolic link" : "Cloud placeholder") : nil {
+              let attachment = NSTextAttachment()
+              attachment.image = icon
+              attachment.bounds = NSRect(x: 0, y: -1, width: 13, height: 13)
+              decorated.append(NSAttributedString(attachment: attachment))
+            } else {
+              decorated.append(NSAttributedString(string: badge, attributes: [
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .font: NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold),
+                .paragraphStyle: paragraph,
+              ]))
+            }
+          }
+          field.attributedStringValue = decorated
+        }
+        let hints = [git.map { "Git " + $0 }, entry.offline ? "Cloud placeholder" : nil,
+          link ? "Links to " + entry.url.resolvingSymlinksInPath().path : nil].compactMap { $0 }
+        cell.toolTip = ([label] + hints).joined(separator: " · ")
+        accessibilityLabel = ([label] + hints).joined(separator: ", ")
       case "Modified":
         label = entry.modified?.formatted(date: .abbreviated, time: .shortened) ?? "—"
       case "Kind": label = entry.folder ? "Folder" : entry.url.pathExtension.uppercased()
@@ -424,7 +484,13 @@ struct FileTable: NSViewRepresentable {
           ? "—"
           : ByteCountFormatter.string(fromByteCount: Int64(entry.size ?? 0), countStyle: .file)
       }
-      cell.textField?.stringValue = label
+      if !isName {
+        cell.textField?.stringValue = label
+        cell.textField?.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        cell.toolTip = label == "—" || label.isEmpty ? nil : label
+      }
+      cell.textField?.setAccessibilityLabel(accessibilityLabel ?? label)
+      cell.textField?.cell?.isScrollable = false
       cell.textField?.isEditable = false
       cell.textField?.delegate = self
       cell.alphaValue = parent.cut.contains(entry.url) ? 0.5 : 1
@@ -434,6 +500,7 @@ struct FileTable: NSViewRepresentable {
       guard let url = editing, let field = obj.object as? NSTextField else { return }
       editing = nil
       field.isEditable = false
+      field.cell?.isScrollable = false
       let cancelled = obj.userInfo?["NSTextMovement"] as? Int == NSTextMovement.cancel.rawValue
       let proposed = field.stringValue
       field.stringValue = url.lastPathComponent
@@ -446,6 +513,9 @@ struct FileTable: NSViewRepresentable {
       _ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?,
       proposedChildIndex index: Int
     ) -> NSDragOperation {
+      let target = (item as? FileTreeNode).flatMap { $0.entry.folder ? $0.entry.url : nil }
+      hover.update(info, folder: target, target: target ?? parent.folder,
+        feedback: parent.dropFeedback, open: parent.springOpen)
       if let node = item as? FileTreeNode, node.entry.folder {
         if index != NSOutlineViewDropOnItemIndex {
           outlineView.setDropItem(node, dropChildIndex: NSOutlineViewDropOnItemIndex)
@@ -459,6 +529,7 @@ struct FileTable: NSViewRepresentable {
       _ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?,
       childIndex index: Int
     ) -> Bool {
+      clearDrop()
       let urls = droppedFiles(info)
       guard !urls.isEmpty else { return false }
       let destination = (item as? FileTreeNode).flatMap { $0.entry.folder ? $0.entry.url : nil }

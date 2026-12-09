@@ -111,6 +111,17 @@ private struct ProjectFixture {
     summary: CLI session
     """)
   try fixture.write(".gemini/projects.json", json: ["projects": [nonGit.path: "notes"]])
+  try fixture.write(".gemini/tmp/notes/chats/session-1.jsonl", text: """
+    {"sessionId":"gemini-1","summary":"Notes in Gemini","lastUpdated":"2026-11-03T00:00:00Z"}
+    {"type":"user","content":"A conversation message"}
+    """)
+  try fixture.write("Library/Application Support/Cursor/User/workspaceStorage/3/workspace.json",
+    json: ["folder": nonGit.absoluteString])
+  try fixture.database("Library/Application Support/Cursor/User/workspaceStorage/3/state.vscdb", sql: """
+    CREATE TABLE ItemTable (key, value);
+    INSERT INTO ItemTable VALUES ('composer.composerData',
+      '{"allComposers":[{"composerId":"cursor-1","name":"Notes in Cursor","lastUpdatedAt":1793600000}]}');
+    """)
   try fixture.write("Library/Application Support/Code/User/workspaceStorage/1/workspace.json",
     json: ["folder": repo.absoluteString])
   try fixture.write("Code/Examples.code-workspace", text: """
@@ -132,11 +143,16 @@ private struct ProjectFixture {
   #expect(project.sessions.first?.archived == true)
   let checkout = try #require(found.projects.first { $0.root.lastPathComponent == "Example Experiments" })
   #expect(checkout.branch.contains("experiment"))
+  #expect(checkout.repository == project.repository)
+  #expect(checkout.sessions.first { $0.source == .t3 }?.directory.path == worktree.path)
+  #expect(try Projects.badges(in: subfolder)[subfolder.appendingPathComponent("changed.txt").path] == "?")
   #expect(checkout.sessions.first { $0.source == .t3 }?.model == "dev-model")
   #expect(checkout.sessions.first { $0.source == .copilot }?.title == "CLI session")
   let notes = try #require(found.projects.first { $0.root.lastPathComponent == "Notes" })
   #expect(notes.sources == [.claude, .openCode, .gemini, .cursor])
-  #expect(notes.sessions.count == 2)
+  #expect(notes.sessions.count == 4)
+  #expect(notes.sessions.first { $0.source == .gemini }?.identifier == "gemini-1")
+  #expect(notes.sessions.first { $0.source == .cursor }?.title == "Notes in Cursor")
   #expect(notes.sessions.first { $0.source == .claude }?.title == nil)
   #expect(notes.sessions.first { $0.source == .openCode }?.model == "code-model")
   let missing = try #require(found.projects.first { $0.name == "Removed Project" })

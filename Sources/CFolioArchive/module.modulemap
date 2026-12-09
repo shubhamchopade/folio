@@ -1,0 +1,5 @@
+module CFolioArchive [system] {
+  header "archive-api.h"
+  link "archive"
+  export *
+}

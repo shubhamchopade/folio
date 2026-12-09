@@ -45,7 +45,7 @@ enum CodeLanguage: String, Sendable {
     case "sql": return .sql
     case "html", "htm", "xml", "svg", "plist", "entitlements": return .markup
     case "css", "scss", "less": return .css
-    case "md", "markdown": return .markdown
+    case "md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "mkdown": return .markdown
     default: return .plain
     }
   }

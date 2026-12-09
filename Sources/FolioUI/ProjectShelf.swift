@@ -5,6 +5,11 @@ struct ProjectWorkspace: View {
   @Binding var showPreview: Bool
   let showHidden: Bool
   let browse: (URL) -> Void
+  var selectionChanged: (Set<URL>) -> Void = { _ in }
+  var folderChanged: (URL?) -> Void = { _ in }
+  var fileCommands: (Set<URL>) -> [PaletteItem] = { _ in [] }
+  var extract: ((TransferItem) -> Void)?
+  @State private var ports: [Projects.ProjectPort] = []
 
   private enum Scope: String, CaseIterable, Identifiable {
     case checkouts = "Projects", filenames = "Filenames", contents = "Contents", port = "Port"
@@ -56,6 +61,7 @@ struct ProjectWorkspace: View {
   @State private var selected: URL?
   @State private var folder: URL?
   @State private var file: URL?
+  @State private var resultSelection: Set<URL> = []
   @State private var scope = Scope.checkouts
   @State private var query = ""
   @State private var includeIgnored = false
@@ -75,6 +81,9 @@ struct ProjectWorkspace: View {
   @State private var report: Report?
   @State private var showChangedOnly = false
   @State private var problem: String?
+  @State private var terminal: ProjectTerminal?
+  @State private var terminalOwner = UUID()
+  @State private var terminalFocusRequest: UUID?
 
   private var project: Project? { projects.first { $0.root == selected } }
   private var projectChanges: [Projects.Change] {
@@ -128,8 +137,22 @@ struct ProjectWorkspace: View {
       }
     }
     .task(id: revision) { await discover() }
+    .task(id: projects.filter(\.available).map(\.root)) {
+      let roots = projects.filter(\.available).map(\.root)
+      ports = []
+      guard !roots.isEmpty else { return }
+      while !Task.isCancelled {
+        let worker = Task.detached { try Projects.activePorts(in: roots) }
+        let result = await withTaskCancellationHandler { try? await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled else { return }
+        ports = result ?? []
+        guard (try? await Task.sleep(for: .seconds(8))) != nil else { return }
+      }
+    }
     .task(id: folderRequest) { await loadFolder(folderRequest) }
+    .onChange(of: currentFolder, initial: true) { _, folder in folderChanged(folder) }
     .task(id: request) { await search(request) }
+    .onDisappear(perform: hideTerminal)
     .onChange(of: scope) {
       query = ""
       selectFile(nil)
@@ -230,38 +253,16 @@ struct ProjectWorkspace: View {
           .help(sourceFilter.map { "Source: " + $0.rawValue } ?? "Filter by source")
       }.padding(.horizontal, 12).frame(height: 38)
       Divider()
-      List(matchingProjects, selection: Binding(get: { selected }, set: { selectCheckout($0) })) { checkout in
-        HStack(alignment: .top, spacing: 8) {
-          Image(systemName: checkout.isGit ? "arrow.triangle.branch" : "folder")
-            .frame(width: 14).accessibilityHidden(true).padding(.top, 2)
-          VStack(alignment: .leading, spacing: 3) {
-            Text(checkout.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-            let sources = checkout.sources.filter { $0 != .git && $0 != .folder }
-            if !sources.isEmpty {
-              Text(sources.map(\.rawValue).joined(separator: ", ")).lineLimit(1).font(.caption)
+      List(selection: Binding(get: { selected }, set: { selectCheckout($0) })) {
+        ForEach(checkoutGroups) { group in
+          if group.checkouts.count > 1 {
+            Section(group.repository.lastPathComponent + " · " + group.checkouts.count.formatted() + " Worktrees") {
+              ForEach(group.checkouts) { checkoutRow($0) }
             }
-            if !checkout.branch.isEmpty {
-              Text(checkout.branch).lineLimit(1).font(.caption)
-            }
-            HStack(spacing: 4) {
-              if !checkout.available {
-                Text("Folder unavailable")
-              } else if checkout.isGit {
-                let count = checkout.status.split(separator: "\n").count
-                Text(count == 0 ? "Clean" : "\(count) changed")
-              } else if sources.isEmpty {
-                Text("Local folder")
-              }
-              if let date = checkout.activity {
-                Text(date, style: .relative).lineLimit(1)
-              }
-            }.font(.caption2).foregroundStyle(.secondary)
+          } else if let checkout = group.checkouts.first {
+            checkoutRow(checkout)
           }
-          Spacer(minLength: 0)
         }
-        .padding(.vertical, 4)
-        .tag(checkout.root)
-        .help(checkout.root.path)
       }
       .listStyle(.plain)
       .accessibilityIdentifier("project-checkouts")
@@ -274,17 +275,80 @@ struct ProjectWorkspace: View {
     }.background(Color(nsColor: .controlBackgroundColor))
   }
 
+  private struct CheckoutGroup: Identifiable {
+    let repository: URL
+    let checkouts: [Project]
+    var id: URL { repository }
+  }
+
+  private var checkoutGroups: [CheckoutGroup] {
+    let byRepository = Dictionary(grouping: matchingProjects) { $0.repository ?? $0.root }
+    var seen = Set<URL>()
+    return matchingProjects.compactMap { checkout in
+      let root = checkout.repository ?? checkout.root
+      guard seen.insert(root).inserted else { return nil }
+      return CheckoutGroup(repository: root, checkouts: byRepository[root] ?? [])
+    }
+  }
+
+  private func checkoutRow(_ checkout: Project) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: checkout.isGit ? "arrow.triangle.branch" : "folder")
+        .frame(width: 14).accessibilityHidden(true).padding(.top, 2)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(checkout.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+        let sources = checkout.sources.filter { $0 != .git && $0 != .folder }
+        if !sources.isEmpty {
+          Text(sources.map(\.rawValue).joined(separator: ", ")).lineLimit(1).font(.caption)
+        }
+        if !checkout.branch.isEmpty {
+          Text(checkout.branch).lineLimit(1).font(.caption)
+        }
+        HStack(spacing: 4) {
+          if !checkout.available {
+            Text("Folder unavailable")
+          } else if checkout.isGit {
+            let count = checkout.status.split(separator: "\n").count
+            Text(count == 0 ? "Clean" : "\(count) changed")
+          } else if sources.isEmpty {
+            Text("Local folder")
+          }
+          if let date = checkout.activity {
+            Text(date, style: .relative).lineLimit(1)
+          }
+        }.font(.caption2).foregroundStyle(.secondary)
+        if let listener = ports.first(where: { $0.project == checkout.root }) {
+          Label("localhost:\(String(listener.port))", systemImage: "network")
+            .font(.caption.monospacedDigit()).lineLimit(1).foregroundStyle(.secondary)
+        }
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.vertical, 4)
+    .tag(checkout.root)
+    .help(checkout.root.path)
+  }
+
   private var workArea: some View {
     VStack(spacing: 0) {
       searchBar
       Divider()
-      HSplitView {
-        filesPane.frame(minWidth: 224, idealWidth: 356, maxWidth: .infinity, maxHeight: .infinity)
-        if showPreview {
-          inspector.frame(minWidth: 260, idealWidth: 326, maxWidth: .infinity)
-            .layoutPriority(-1)
+      VSplitView {
+        PreviewSplit(showPreview: showPreview, minimumListWidth: 224, idealListWidth: 356) {
+          filesPane.frame(minWidth: 224)
+        } preview: {
+          inspector
+        }.frame(minHeight: 120, maxHeight: .infinity)
+        if let terminal {
+          ProjectTerminalPane(
+            session: terminal, owner: terminalOwner, focusRequest: terminalFocusRequest,
+            open: { showTerminal(terminal) }, hide: hideTerminal
+          )
+          .id(terminal.root)
+          .frame(minHeight: 176, idealHeight: 228, maxHeight: .infinity)
+          .layoutPriority(-1)
         }
-      }.frame(maxHeight: .infinity)
+      }
     }.frame(minWidth: showPreview ? 485 : 224, maxWidth: .infinity, maxHeight: .infinity)
   }
 
@@ -368,6 +432,9 @@ struct ProjectWorkspace: View {
           Button { browse(currentFolder) } label: {
             Label("Browse in Files", systemImage: "folder").labelStyle(.iconOnly)
           }.buttonStyle(.borderless).help("Browse this folder in Files")
+          Button { openTerminal(project) } label: {
+            Label("Show Terminal", systemImage: "terminal").labelStyle(.iconOnly)
+          }.buttonStyle(.borderless).help("Show project terminal")
           checkoutActions(project)
         }.padding(.horizontal, 12).frame(height: 38)
         Divider()
@@ -419,10 +486,20 @@ struct ProjectWorkspace: View {
         showSessions = false
         showPreview = true
       }
+      if let repository = project.repository {
+        let siblings = projects.filter { $0.repository == repository && $0.root != project.root && $0.available }
+        if !siblings.isEmpty {
+          Menu("Switch Worktree") {
+            ForEach(siblings) { sibling in
+              Button(sibling.branch.isEmpty ? sibling.name : sibling.branch) { selectCheckout(sibling.root) }
+            }
+          }
+        }
+      }
       if project.available {
-        Button("Open in Editor") { launch(project.root, inEditor: true) }
+        Button("Open in Editor") { openInEditor(project.root) }
           .keyboardShortcut(.return, modifiers: .command)
-        Button("Open in Terminal") { launch(project.root, inEditor: false) }
+        Button("Show Terminal") { openTerminal(project) }
         Divider()
         Button("Project Disk Usage") { show(.diskUsage) }
         Button("Compare Project Sizes") { show(.allDiskUsage) }
@@ -432,7 +509,7 @@ struct ProjectWorkspace: View {
       if project.available {
         Button("Choose Different Editor…") {
           editor = ""
-          launch(project.root, inEditor: true)
+          openInEditor(project.root)
         }
       }
     } label: {
@@ -538,6 +615,9 @@ struct ProjectWorkspace: View {
               Text("Untracked")
                 .font(.caption2)
                 .foregroundStyle(.blue)
+            }
+            if change.index != "D" && change.worktree != "D" {
+              runScriptButton(url, in: project)
             }
           }
           .padding(.vertical, 3)
@@ -660,6 +740,9 @@ struct ProjectWorkspace: View {
         if let change = statusMap[key.path] {
           gitBadge(change)
         }
+        if !row.entry.folder, !row.entry.offline, let project {
+          runScriptButton(url, in: project)
+        }
       }
       .padding(.leading, CGFloat(row.depth) * 16)
       .padding(.vertical, 2)
@@ -670,12 +753,13 @@ struct ProjectWorkspace: View {
     .accessibilityIdentifier("project-files")
     .contextMenu(forSelectionType: URL.self) { selection in
       if let url = selection.first {
+        ForEach(fileCommands(selection)) { Button($0.title, action: $0.action) }
         if folders.contains(url) {
           let isExpanded = expandedFolders.contains(url.standardizedFileURL)
           Button(isExpanded ? "Collapse Folder" : "Expand Folder") { toggleFolder(url) }
           Button("Open Folder") { enterFolder(url) }
         } else {
-          Button("Open") { NSWorkspace.shared.open(url) }
+          Button("Open") { open(url, folders: folders) }
         }
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         Button("Copy File Path") { copy(url.path) }
@@ -695,7 +779,10 @@ struct ProjectWorkspace: View {
 
   private func fileList(_ urls: [URL], folders: Set<URL>, showPath: Bool) -> some View {
     let statusMap = changeByPath
-    return List(urls, id: \.self, selection: Binding(get: { file }, set: { selectFile($0) })) { url in
+    return List(urls, id: \.self, selection: Binding(get: { resultSelection }, set: { urls in
+      resultSelection = urls
+      selectFile(urls.count == 1 ? urls.first : nil, selection: urls)
+    })) { url in
       HStack(spacing: 8) {
         Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
           .resizable().aspectRatio(contentMode: .fit).frame(width: 20, height: 20)
@@ -713,6 +800,8 @@ struct ProjectWorkspace: View {
         }
         if folders.contains(url) {
           Image(systemName: "chevron.right").font(.caption2).accessibilityHidden(true)
+        } else if url.pathExtension.lowercased() == "sh", let project = projectForScript(url) {
+          runScriptButton(url, in: project)
         }
       }.padding(.vertical, 3).tag(url).help(url.path)
     }
@@ -720,6 +809,7 @@ struct ProjectWorkspace: View {
     .accessibilityIdentifier("project-files")
     .contextMenu(forSelectionType: URL.self) { selection in
       if let url = selection.first {
+        ForEach(fileCommands(selection)) { Button($0.title, action: $0.action) }
         Button(folders.contains(url) ? "Open Folder" : "Open") { open(url, folders: folders) }
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
         Button("Copy File Path") { copy(url.path) }
@@ -735,6 +825,22 @@ struct ProjectWorkspace: View {
     } primaryAction: { selection in
       if let url = selection.first { open(url, folders: folders) }
     }
+  }
+
+  @ViewBuilder private func runScriptButton(_ url: URL, in project: Project) -> some View {
+    if url.pathExtension.lowercased() == "sh" {
+      Button { openTerminal(project, script: url) } label: {
+        Label("Run \(url.lastPathComponent) in Project Terminal", systemImage: "play.fill")
+          .labelStyle(.iconOnly)
+      }
+      .buttonStyle(.borderless)
+      .help("Run \(url.lastPathComponent) in project terminal")
+    }
+  }
+
+  private func projectForScript(_ url: URL) -> Project? {
+    projects.filter { $0.available && url.path.hasPrefix($0.root.path + "/") }
+      .max { $0.root.path.count < $1.root.path.count }
   }
 
   private var inspector: some View {
@@ -777,15 +883,34 @@ struct ProjectWorkspace: View {
           ).id(ReportRequest(report: report, project: selected, file: file, revision: revision))
         } else if let file {
           let modified = scope == .checkouts ? entry(for: file)?.modified : nil
-          FilePreview(url: file, hidden: showHidden, modified: modified) { folder in
+          FilePreview(url: file, hidden: showHidden, modified: modified, openFolder: { folder in
             if scope == .checkouts { enterFolder(folder) }
             else { browse(folder) }
-          }.id(file)
+          }, extract: extract).id(file)
         } else if let project {
           if showSessions && !project.sessions.isEmpty {
-            ProjectSessionsView(project: project).id(project.id)
+            ProjectSessionsView(project: project, browse: browse) { arguments, folder in
+              let checkout = projects.first { $0.root.standardizedFileURL.path == folder.standardizedFileURL.path } ?? project
+              let terminal = ProjectTerminal.session(for: checkout)
+              presentTerminal(terminal, focus: true)
+              Task {
+                do { try await terminal.run(arguments, in: folder) }
+                catch { problem = error.localizedDescription }
+              }
+            }.id(project.id)
           } else {
-            ProjectOverviewView(project: project).id(OverviewRequest(project: project.id, revision: revision))
+            ProjectOverviewView(project: project,
+              siblings: projects.filter { $0.repository != nil && $0.repository == project.repository },
+              ports: ports.filter { $0.project == project.root },
+              switchCheckout: { selectCheckout($0) },
+              browse: browse,
+              editor: openInEditor,
+              changes: { scope = .checkouts; showChangedOnly = true; showSessions = false; selectFile(nil) },
+              sessions: { showSessions = true },
+              openFile: { selectFile($0); showPreview = true },
+              openChange: { selectFile($0); report = .changes; showPreview = true },
+              openTerminal: { openTerminal(project) })
+              .id(OverviewRequest(project: project.id, revision: revision))
           }
         } else {
           ContentUnavailableView(
@@ -825,9 +950,18 @@ struct ProjectWorkspace: View {
     showSessions = false
     report = nil
     if scope == .checkouts { selectFile(nil) }
+    if terminal != nil {
+      if let project, project.available {
+        showTerminal(ProjectTerminal.session(for: project), focus: false)
+      } else {
+        hideTerminal()
+      }
+    }
   }
 
-  private func selectFile(_ url: URL?) {
+  private func selectFile(_ url: URL?, selection: Set<URL>? = nil) {
+    if selection == nil { resultSelection = Set([url].compactMap { $0 }) }
+    selectionChanged(selection ?? resultSelection)
     guard file != url else { return }
     file = url
     report = nil
@@ -845,6 +979,7 @@ struct ProjectWorkspace: View {
 
   private func open(_ url: URL, folders: Set<URL>) {
     if folders.contains(url) { enterFolder(url) }
+    else if Archive.supportsBrowsing(url) { selectFile(url); showPreview = true }
     else { NSWorkspace.shared.open(url) }
   }
 
@@ -975,22 +1110,52 @@ struct ProjectWorkspace: View {
     }
   }
 
-  private func launch(_ root: URL, inEditor: Bool) {
-    let application: URL?
-    if inEditor {
-      if !editor.isEmpty {
-        application = URL(fileURLWithPath: editor)
-      } else {
-        let panel = NSOpenPanel()
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.allowedContentTypes = [.applicationBundle]
-        if panel.runModal() == .OK, let url = panel.url {
-          editor = url.path
-          application = url
-        } else { application = nil }
+  private func openTerminal(_ project: Project, script: URL? = nil) {
+    let session = ProjectTerminal.session(for: project)
+    if let script {
+      presentTerminal(session, focus: true)
+      Task {
+        do { try await session.run(script) }
+        catch { problem = error.localizedDescription }
       }
     } else {
-      application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal")
+      showTerminal(session)
+    }
+  }
+
+  private func showTerminal(_ session: ProjectTerminal, focus: Bool = true) {
+    presentTerminal(session, focus: focus)
+    do {
+      try session.start()
+    } catch {
+      problem = error.localizedDescription
+    }
+  }
+
+  private func presentTerminal(_ session: ProjectTerminal, focus: Bool) {
+    if terminal !== session { hideTerminal() }
+    terminalFocusRequest = focus ? UUID() : nil
+    session.owner = terminalOwner
+    terminal = session
+  }
+
+  private func hideTerminal() {
+    if terminal?.owner == terminalOwner { terminal?.owner = nil }
+    terminal = nil
+  }
+
+  private func openInEditor(_ root: URL) {
+    let application: URL?
+    if !editor.isEmpty {
+      application = URL(fileURLWithPath: editor)
+    } else {
+      let panel = NSOpenPanel()
+      panel.directoryURL = URL(fileURLWithPath: "/Applications")
+      panel.allowedContentTypes = [.applicationBundle]
+      if panel.runModal() == .OK, let url = panel.url {
+        editor = url.path
+        application = url
+      } else { application = nil }
     }
     if let application {
       NSWorkspace.shared.open([root], withApplicationAt: application, configuration: .init()) {

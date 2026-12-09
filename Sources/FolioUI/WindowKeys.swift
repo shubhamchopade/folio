@@ -1,3 +1,4 @@
+import SwiftTerm
 import SwiftUI
 
 /// Local monitoring keeps toolbar shortcuts available while an AppKit pane owns first responder.
@@ -16,9 +17,15 @@ struct WindowKeys: NSViewRepresentable {
       }
       guard window != nil else { return }
       monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-        guard let self, let window = self.window, window.isKeyWindow,
-          window.attachedSheet == nil, !(window.firstResponder is NSTextView)
+        guard let self, let window = self.window,
+          (event.window ?? NSApp.keyWindow) === window,
+          window.attachedSheet == nil,
+          !(window.firstResponder is TerminalView)
         else { return event }
+        if window.firstResponder is NSTextView {
+          let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
+          guard flags == .command, event.charactersIgnoringModifiers?.lowercased() == "k" else { return event }
+        }
         return self.handle?(event) == true ? nil : event
       }
     }

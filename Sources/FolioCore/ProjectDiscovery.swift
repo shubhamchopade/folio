@@ -18,6 +18,7 @@ public struct ProjectSession: Identifiable, Sendable {
   public let branch: String?
   public let model: String?
   public let archived: Bool
+  public let directory: URL
 }
 
 public struct ProjectDiscoveryResult: Sendable {
@@ -81,9 +82,8 @@ enum ProjectDiscovery {
     }
     try read(.gemini) {
       let root = directory("GEMINI_CLI_HOME", fallback: "", home: home, environment: environment)
-        .appendingPathComponent(".gemini/projects.json")
-      guard let projects = try jsonIfPresent(root)?["projects"] as? [String: String] else { return [] }
-      return projects.map { ProjectLocation(path: $0.key, source: .gemini, title: $0.value) }
+        .appendingPathComponent(".gemini", isDirectory: true)
+      return try gemini(root)
     }
     for (source, name): (ProjectSource, String) in [
       (.vsCode, "Code"), (.vsCodeInsiders, "Code - Insiders"), (.cursor, "Cursor"),
@@ -376,6 +376,51 @@ enum ProjectDiscovery {
     }
   }
 
+  private static func gemini(_ root: URL) throws -> [ProjectLocation] {
+    let projects = try jsonIfPresent(root.appendingPathComponent("projects.json"))?["projects"] as? [String: String] ?? [:]
+    var records: [ProjectLocation] = []
+    let temporary = root.appendingPathComponent("tmp", isDirectory: true)
+    for (path, name) in projects where path.hasPrefix("/") {
+      try Task.checkCancellation()
+      records.append(ProjectLocation(path: path, source: .gemini, title: name))
+      guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { continue }
+      let chats = temporary.appendingPathComponent(name, isDirectory: true).appendingPathComponent("chats", isDirectory: true)
+      for file in try children(chats) where file.lastPathComponent.hasPrefix("session-") {
+        try Task.checkCancellation()
+        let header: [String: Any]?
+        if file.pathExtension == "jsonl" {
+          header = jsonHeader(file).first { $0["sessionId"] is String }
+        } else if file.pathExtension == "json",
+          let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 4 * 1024 * 1024 {
+          header = try? jsonIfPresent(file)
+        } else { continue }
+        if let header, let record = session(.gemini, path: path, id: header["sessionId"] as? String,
+          title: header["summary"] as? String,
+          activity: modificationDate(file) ?? date(header["lastUpdated"] as? String)) {
+          records.append(record)
+        }
+      }
+    }
+    return records
+  }
+
+  private static func composerSessions(_ databaseURL: URL, source: ProjectSource, path: String) throws -> [ProjectLocation] {
+    try database(databaseURL) { db in
+      let tables = try rows(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ItemTable'")
+      guard !tables.isEmpty else { return [] }
+      return try rows(db, """
+        SELECT json_extract(entry.value, '$.composerId'), json_extract(entry.value, '$.name'),
+          COALESCE(json_extract(entry.value, '$.lastUpdatedAt'), json_extract(entry.value, '$.createdAt'))
+        FROM ItemTable, json_each(CASE WHEN json_valid(ItemTable.value) THEN ItemTable.value ELSE '{}' END,
+          '$.allComposers') AS entry
+        WHERE ItemTable.key = 'composer.composerData' AND entry.type = 'object'
+        LIMIT 2000
+        """).compactMap {
+          session(source, path: path, id: $0[0], title: $0[1], activity: date($0[2]))
+        }
+    }
+  }
+
   private static func editor(_ root: URL, source: ProjectSource) throws -> [ProjectLocation] {
     var records: [ProjectLocation] = []
     for folder in try children(root) {
@@ -385,6 +430,12 @@ enum ProjectDiscovery {
       let activity = modificationDate(file)
       if let path = localFile(workspace["folder"] as? String)?.path {
         records.append(ProjectLocation(path: path, source: source, activity: activity))
+        if source == .cursor || source == .windsurf {
+          do {
+            records += try composerSessions(folder.appendingPathComponent("state.vscdb"), source: source, path: path)
+          } catch is CancellationError { throw CancellationError() }
+          catch { /* An editor may use a different database schema. Keep its workspace. */ }
+        }
       } else if let url = localFile(workspace["workspace"] as? String) {
         let data = try? Data(contentsOf: url)
         let config = data.flatMap { try? JSONSerialization.jsonObject(with: $0, options: [.json5Allowed]) }
@@ -416,6 +467,6 @@ enum ProjectDiscovery {
     guard let path, let id else { return nil }
     return ProjectLocation(path: path, source: source, activity: activity,
       session: ProjectSession(source: source, identifier: id, title: title, activity: activity,
-        branch: branch, model: model, archived: archived))
+        branch: branch, model: model, archived: archived, directory: URL(fileURLWithPath: path, isDirectory: true)))
   }
 }

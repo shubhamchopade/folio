@@ -7,6 +7,14 @@ public struct Entry: Identifiable, Sendable, Equatable {
   public let size: Int?
   public let modified: Date?
   public let offline: Bool
+
+  public init(url: URL, folder: Bool, size: Int?, modified: Date?, offline: Bool) {
+    self.url = url
+    self.folder = folder
+    self.size = size
+    self.modified = modified
+    self.offline = offline
+  }
 }
 
 let metadataKeys: Set<URLResourceKey> = [
@@ -63,6 +71,24 @@ public final class DirectoryWatch {
     source.resume()
   }
   deinit { source.cancel() }
+}
+
+public func parentFolder(of folder: URL) -> URL {
+  let standardized = folder.standardizedFileURL
+  guard standardized.path != "/" else { return standardized }
+  return standardized.deletingLastPathComponent().standardizedFileURL
+}
+
+public func ancestorFolders(of folder: URL) -> [URL] {
+  var current = folder.standardizedFileURL
+  var result = [current]
+  while current.path != "/" {
+    let parent = parentFolder(of: current)
+    if parent.path == current.path { break }
+    current = parent
+    result.append(current)
+  }
+  return result.reversed()
 }
 
 public func requiresDownload(_ root: URL) throws -> Bool {

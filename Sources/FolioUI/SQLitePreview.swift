@@ -649,8 +649,10 @@ private struct SQLiteDataGrid: NSViewRepresentable {
         field = NSTextField(labelWithString: "")
         field.identifier = id
         field.lineBreakMode = .byTruncatingTail
+        field.usesSingleLineMode = true
         field.maximumNumberOfLines = 1
         field.cell?.truncatesLastVisibleLine = true
+        field.clipsToBounds = true
       }
 
       field.stringValue = cell.displayText

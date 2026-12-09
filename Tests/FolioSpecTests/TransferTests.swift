@@ -282,3 +282,171 @@ private struct TransferFixture {
   #expect(try Data(contentsOf: collision) == Data([3]))
   await fixture.cleanup(queue)
 }
+
+@MainActor @Test func dryRunRejectsChangedSourcesAndDoesNotWriteFiles() async throws {
+  let fixture = try TransferFixture()
+  let queue = TransferQueue(folder: fixture.storage)
+  let source = fixture.source.appending(path: "original.txt")
+  let destination = fixture.destination.appending(path: "final.txt")
+  try Data([1]).write(to: source)
+  let review = try TransferReviewLine.prepare([TransferItem(.move, source, to: destination)])
+  #expect(review.count == 1)
+  #expect(review.first?.blocksStart == false)
+  #expect(!FileManager.default.fileExists(atPath: destination.path))
+  try Data([2, 3]).write(to: source)
+  queue.submit("Reviewed Move", review.map(\.item))
+  try await waitFor { !queue.busy }
+  #expect(queue.jobs.first?.state == .review)
+  #expect(try Data(contentsOf: source) == Data([2, 3]))
+  #expect(!FileManager.default.fileExists(atPath: destination.path))
+  await fixture.cleanup(queue)
+}
+
+@MainActor @Test func archiveExtractionUsesJournalAndCanUndoAfterRelaunch() async throws {
+  let fixture = try TransferFixture()
+  let queue = TransferQueue(folder: fixture.storage)
+  let file = fixture.source.appending(path: "notes[1].txt")
+  try Data("member payload".utf8).write(to: file)
+  let archive = try Archive.prepare([fixture.source])
+  defer { try? FileManager.default.removeItem(at: archive.deletingLastPathComponent()) }
+  let members = try Archive.contents(of: archive)
+  let member = try #require(members.first { $0.name == file.lastPathComponent })
+  #expect(member.path == ["source", file.lastPathComponent])
+  let review = try TransferReviewLine.prepare([TransferItem(extracting: member, from: archive, to: fixture.destination)])
+  #expect(review.first?.blocksStart == false)
+  queue.submit("Extract from Archive", review.map(\.item))
+  try await waitFor { !queue.busy }
+  let output = fixture.destination.appending(path: member.name)
+  #expect(try Data(contentsOf: output) == Data("member payload".utf8))
+  let reopened = TransferQueue(folder: fixture.storage)
+  reopened.reverse(redo: false)
+  try await waitFor { !reopened.busy }
+  #expect(!FileManager.default.fileExists(atPath: output.path))
+  await fixture.cleanup(reopened)
+}
+
+@MainActor @Test func organizationCreatesFoldersAndReversesAsOneJob() async throws {
+  let fixture = try TransferFixture()
+  let file = fixture.source.appending(path: "notes.txt")
+  try Data([7]).write(to: file)
+  let result = try LocalOrganizer.organize.plan(in: AgentContext(folder: fixture.source))
+  let review = try TransferReviewLine.prepare(result.plannedActions.map { $0.toTransferItem() })
+  #expect(review.count == 2)
+  #expect(review.filter(\.blocksStart).isEmpty)
+  let queue = TransferQueue(folder: fixture.storage)
+  queue.submit("Organize", review.map(\.item))
+  try await waitFor { !queue.busy }
+  #expect(queue.jobs.first?.completed == 2)
+  let folder = try #require(result.plannedActions.first?.source)
+  #expect(try Data(contentsOf: folder.appending(path: file.lastPathComponent)) == Data([7]))
+  let reopened = TransferQueue(folder: fixture.storage)
+  reopened.reverse(redo: false)
+  try await waitFor { !reopened.busy }
+  #expect(try Data(contentsOf: file) == Data([7]))
+  #expect(!FileManager.default.fileExists(atPath: folder.path))
+  await fixture.cleanup(reopened)
+}
+
+@Test func compressedTarListsSubfoldersAndSkipsLinkExtraction() throws {
+  let fixture = try TransferFixture()
+  defer { try? FileManager.default.removeItem(at: fixture.root) }
+  let child = fixture.source.appending(path: "docs", directoryHint: .isDirectory)
+  try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+  let document = child.appending(path: "notes.txt")
+  try Data("tar member".utf8).write(to: document)
+  try FileManager.default.createSymbolicLink(at: child.appending(path: "link"), withDestinationURL: document)
+  let archive = fixture.root.appending(path: "docs.tar.gz")
+  let tar = Process()
+  tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+  tar.arguments = ["-czf", archive.path, "-C", fixture.source.path, "docs"]
+  try tar.run()
+  tar.waitUntilExit()
+  try #require(tar.terminationStatus == 0)
+  let members = try Archive.contents(of: archive)
+  #expect(members.first { $0.name == "docs" }?.folder == true)
+  #expect(members.first { $0.name == "link" }?.extractable == false)
+  let member = try #require(members.first { $0.name == "notes.txt" })
+  let output = fixture.destination.appending(path: member.name)
+  try Archive.extract(member, from: archive, to: output, control: TransferControl())
+  #expect(try Data(contentsOf: output) == Data("tar member".utf8))
+}
+
+@MainActor @Test func extractsMultipleArchiveMembersAsOneUndoableFolder() async throws {
+  let fixture = try TransferFixture()
+  let fm = FileManager.default
+  let docs = fixture.source.appending(path: "docs")
+  try fm.createDirectory(at: docs.appending(path: "empty"), withIntermediateDirectories: true)
+  let notes = docs.appending(path: "notes.txt")
+  try Data("first".utf8).write(to: notes)
+  let archive = fixture.root.appending(path: "Delivery.tar")
+  func tar(_ args: [String]) throws {
+    let command = Process()
+    command.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+    command.arguments = args
+    try command.run()
+    command.waitUntilExit()
+    try #require(command.terminationStatus == 0)
+  }
+  try tar(["-cf", archive.path, "-C", fixture.source.path, "docs"])
+  try Data("second".utf8).write(to: notes)
+  try tar(["-rf", archive.path, "-C", fixture.source.path, "docs/notes.txt"])
+
+  let members = try Archive.contents(of: archive)
+  let listed = try FileEvidence(archive)
+  let first = try #require(members.first { $0.extractable })
+  let preview = fixture.root.appending(path: "preview")
+  try await Archive.preview(first, from: archive, at: preview, evidence: listed)
+  #expect(try String(contentsOf: preview, encoding: .utf8) == "first")
+  let lines = try TransferReviewLine.prepare([
+    TransferItem(extracting: members, from: archive, to: fixture.destination, evidence: listed)
+  ])
+  #expect(lines.first?.blocksStart == false)
+  let queue = TransferQueue(folder: fixture.storage)
+  queue.submit("Extract archive", lines.map(\.item))
+  try await waitFor { !queue.busy }
+  let output = fixture.destination.appending(path: "Delivery/docs")
+  #expect(try String(contentsOf: output.appending(path: "notes.txt"), encoding: .utf8) == "first")
+  #expect(try String(contentsOf: output.appending(path: "notes 2.txt"), encoding: .utf8) == "second")
+  #expect(try fm.contentsOfDirectory(atPath: output.appending(path: "empty").path).isEmpty)
+  #expect(queue.journal.history.count == 1)
+  queue.reverse(redo: false)
+  try await waitFor { !queue.busy }
+  #expect(try fm.contentsOfDirectory(atPath: fixture.destination.path).isEmpty)
+
+  try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: archive.path)
+  let stale = try TransferReviewLine.prepare([
+    TransferItem(extracting: members, from: archive, to: fixture.destination, evidence: listed)
+  ])
+  #expect(stale.first?.blocksStart == true)
+  await fixture.cleanup(queue)
+}
+
+@MainActor @Test func reviewingABatchAllowsTwoSourcesWithTheSameName() async throws {
+  let fixture = try TransferFixture()
+  let fm = FileManager.default
+  let secondFolder = fixture.root.appending(path: "second")
+  try fm.createDirectory(at: secondFolder, withIntermediateDirectories: false)
+  let first = fixture.source.appending(path: "notes.txt")
+  let second = secondFolder.appending(path: "notes.txt")
+  let target = fixture.destination.appending(path: "notes.txt")
+  try Data([1]).write(to: first)
+  try Data([2]).write(to: second)
+
+  let lines = try TransferReviewLine.prepare([
+    TransferItem(.move, first, to: target), TransferItem(.move, second, to: target),
+  ])
+  #expect(lines.filter(\.blocksStart).isEmpty)
+  #expect(lines.last?.detail?.contains("earlier item") == true)
+  let queue = TransferQueue(folder: fixture.storage)
+  queue.submit("Move notes", lines.map(\.item))
+  try await waitFor { queue.conflict != nil }
+  queue.decide(.keepBoth, remaining: false)
+  try await waitFor { !queue.busy }
+  #expect(queue.jobs.first?.completed == 2)
+  #expect(try fm.contentsOfDirectory(atPath: fixture.destination.path).count == 2)
+  queue.reverse(redo: false)
+  try await waitFor { !queue.busy }
+  #expect(try Data(contentsOf: first) == Data([1]))
+  #expect(try Data(contentsOf: second) == Data([2]))
+  await fixture.cleanup(queue)
+}

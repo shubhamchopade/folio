@@ -1,57 +1,100 @@
 @preconcurrency import Quartz
 import SwiftUI
 
-struct QuickLookPanel: NSViewControllerRepresentable {
-  @Binding var url: URL?
-  func makeNSViewController(context: Context) -> Controller { Controller() }
-  func updateNSViewController(_ controller: Controller, context: Context) {
-    guard let url else { return }
+@MainActor
+protocol FileSelectionPreviewing: AnyObject {
+  func previewCurrentSelection()
+}
+
+struct QuickLookPanel: NSViewRepresentable {
+  @Binding var request: [URL]?
+
+  func makeNSView(context: Context) -> Anchor { Anchor() }
+
+  func updateNSView(_ view: Anchor, context: Context) {
+    guard let request, !request.isEmpty else { return }
     Task { @MainActor in
-      guard self.url == url else { return }
-      controller.show(url)
-      self.url = nil
+      guard self.request == request else { return }
+      view.show(request)
+      self.request = nil
     }
   }
-  final class Controller: NSViewController, @preconcurrency QLPreviewPanelDataSource,
-    QLPreviewPanelDelegate
-  {
-    private var item: URL?
+
+  static func dismantleNSView(_ view: Anchor, coordinator: ()) { view.closeIfOwned() }
+
+  final class Anchor: NSView, @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
+    private var items: [URL] = []
     private weak var previous: NSResponder?
-    override func loadView() { view = NSView() }
-    func show(_ url: URL) {
-      guard let window = view.window, let panel = QLPreviewPanel.shared() else { return }
-      if panel.isVisible {
-        panel.orderOut(nil)
+
+    override var acceptsFirstResponder: Bool { true }
+
+    func show(_ urls: [URL]) {
+      guard let window, let panel = QLPreviewPanel.shared() else { return }
+      if panel.isVisible, panel.dataSource === self {
+        if items == urls {
+          panel.orderOut(nil)
+        } else {
+          items = urls
+          panel.reloadData()
+          panel.currentPreviewItemIndex = 0
+        }
         return
       }
       previous = window.firstResponder
-      item = url
-      window.makeFirstResponder(self)
+      items = urls
+      guard window.makeFirstResponder(self) else {
+        items = []
+        return
+      }
       panel.updateController()
-      panel.makeKeyAndOrderFront(nil)
+      if panel.dataSource !== self {
+        panel.dataSource = self
+        panel.delegate = self
+      }
       panel.reloadData()
+      panel.makeKeyAndOrderFront(nil)
+      panel.currentPreviewItemIndex = 0
     }
-    override var acceptsFirstResponder: Bool { true }
+
+    func closeIfOwned() {
+      guard QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(),
+        panel.dataSource === self else { return }
+      panel.orderOut(nil)
+      panel.dataSource = nil
+      panel.delegate = nil
+    }
+
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-      MainActor.assumeIsolated { item != nil }
+      MainActor.assumeIsolated { !items.isEmpty }
     }
+
     override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
       MainActor.assumeIsolated {
         panel.dataSource = self
         panel.delegate = self
       }
     }
+
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
       MainActor.assumeIsolated {
         panel.dataSource = nil
         panel.delegate = nil
-        item = nil
-        if let previous, view.window?.firstResponder === self { view.window?.makeFirstResponder(previous) }
+        items = []
+        if let previous, window?.firstResponder === self { window?.makeFirstResponder(previous) }
       }
     }
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { item == nil ? 0 : 1 }
+
+    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int { items.count }
+
     func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> (any QLPreviewItem)! {
-      item as NSURL?
+      items.indices.contains(index) ? items[index] as NSURL : nil
+    }
+
+    @MainActor func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
+      guard event.type == .keyDown, event.keyCode == 49,
+        event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty else { return false }
+      panel.orderOut(nil)
+      return true
     }
   }
 }

@@ -12,7 +12,7 @@ public enum CollisionRule: String, CaseIterable, Codable, Sendable {
 
 public struct TransferItem: Codable, Sendable, Identifiable {
   public enum Operation: String, Codable, Sendable {
-    case copy, move, duplicate, archive, trash, emptyFolder, file, folder
+    case copy, move, duplicate, archive, extract, trash, emptyFolder, file, folder
   }
   public enum State: String, Codable, Sendable { case pending, writing, completed, skipped, review }
   public var id = UUID()
@@ -28,6 +28,8 @@ public struct TransferItem: Codable, Sendable, Identifiable {
   var download = false
   var exact = false
   var origin: FileEvidence?
+  var reviewedSource: FileEvidence?
+  var reviewedTree: String?
   var targetFolder: FileEvidence?
   var staging: CopyStaging?
   var writes: [TransferWrite]?
@@ -35,6 +37,8 @@ public struct TransferItem: Codable, Sendable, Identifiable {
     var url: URL
     var identity: FileEvidence?
   }
+  public private(set) var archiveMember: Archive.Member?
+  public private(set) var archiveMembers: [Archive.Member]?
   var archiveInputs: [ArchiveInput]?
   public var sources: [URL] { archiveInputs?.map(\.url) ?? [source] }
   public var stagingPath: URL? { staging?.folder }
@@ -52,12 +56,107 @@ public struct TransferItem: Codable, Sendable, Identifiable {
         destination.deletingLastPathComponent().resolvingSymlinksInPath())
     }
   }
+  public init(extracting member: Archive.Member, from archive: URL, to folder: URL, evidence: FileEvidence? = nil) {
+    self.init(.extract, archive, to: folder.appendingPathComponent(member.name))
+    archiveMember = member
+    if let evidence { origin = evidence }
+  }
+
+  public init(extracting members: [Archive.Member], from archive: URL, to folder: URL, evidence: FileEvidence? = nil) {
+    let name = archive.lastPathComponent
+    let stem = name.lowercased().hasSuffix(".tar.gz") ? String(name.dropLast(7))
+      : archive.deletingPathExtension().lastPathComponent
+    self.init(.extract, archive, to: folder.appendingPathComponent(stem.isEmpty || stem == name ? "Archive Contents" : stem))
+    archiveMembers = members
+    if let evidence { origin = evidence }
+  }
+
   public init(archiving sources: [URL], to folder: URL) {
     let target = folder.appendingPathComponent("Archive.zip")
     self.init(.archive, target, to: target)
     archiveInputs = sources.map { ArchiveInput(url: $0, identity: try? FileEvidence($0)) }
   }
 
+}
+
+public struct TransferReviewLine: Identifiable, Sendable {
+  public var id: UUID { item.id }
+  public let item: TransferItem
+  public let proposedDestination: URL?
+  public let detail: String?
+  public let blocksStart: Bool
+
+  public static func prepare(_ items: [TransferItem]) throws -> [Self] {
+    var plannedFolders = Set<String>()
+    var destinations: [String: TransferItem] = [:]
+    var destructiveSources = Set<String>()
+    return try items.map { original in
+      try Task.checkCancellation()
+      var item = original
+      let target = item.destination ?? ([.file, .folder].contains(item.operation) ? item.source : nil)
+      let parent = target?.deletingLastPathComponent()
+      do {
+        var sharedDestination = false
+        if let target {
+          let path = target.standardizedFileURL.path
+          if let earlier = destinations[path] {
+            guard !item.exact, !earlier.exact,
+              [.move, .copy, .extract, .archive].contains(item.operation),
+              [.move, .copy, .extract, .archive].contains(earlier.operation) else {
+              throw problem("More than one action uses this destination.")
+            }
+            sharedDestination = true
+          }
+          destinations[path] = item
+        }
+        if [.move, .trash].contains(item.operation),
+          !destructiveSources.insert(item.source.standardizedFileURL.path).inserted {
+          throw problem("More than one action changes this source.")
+        }
+        if let parent, !plannedFolders.contains(parent.standardizedFileURL.path) {
+          let values = try parent.resourceValues(forKeys: [.isDirectoryKey, .isWritableKey])
+          guard values.isDirectory == true, values.isWritable == true else {
+            throw problem("The destination folder is unavailable or read-only.")
+          }
+        }
+        if [.file, .folder].contains(item.operation) {
+          guard try FileEvidence.existing(item.source) == nil else { throw CocoaError(.fileWriteFileExists) }
+          if item.operation == .folder { plannedFolders.insert(item.source.standardizedFileURL.path) }
+          return Self(item: item, proposedDestination: target, detail: nil, blocksStart: false)
+        }
+        if item.archiveInputs == nil {
+          let evidence = try FileEvidence(item.source)
+          guard item.origin?.sameObject(as: evidence) == true else {
+            throw problem("The source changed. Stage the intended item again.")
+          }
+          item.reviewedSource = evidence
+          if evidence.directory, !isOffline(item.source) { item.reviewedTree = try fingerprint(item.source) }
+        }
+        if let parent, plannedFolders.contains(parent.standardizedFileURL.path),
+          try FileEvidence.existing(parent) == nil {
+          let offline = try firstOffline([item.source]) != nil
+          return Self(item: item, proposedDestination: target,
+            detail: offline ? "Download requires confirmation." : "Uses a folder created by this plan.", blocksStart: false)
+        }
+        let inspection = try inspect(item)
+        let detail: String?
+        if let conflict = inspection.conflict {
+          detail = conflict.rules.contains(.merge)
+            ? "Folder already exists. Choose Merge, Replace, Keep Both or Skip during the transfer."
+            : "Destination exists. Folio will ask how to proceed."
+        } else if inspection.offline != nil {
+          detail = "Download requires confirmation."
+        } else if sharedDestination {
+          detail = "An earlier item uses this name. Folio will ask how to keep or replace it."
+        } else if let bytes = inspection.bytes, item.destination != nil {
+          detail = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        } else { detail = nil }
+        return Self(item: item, proposedDestination: inspection.destination ?? target, detail: detail, blocksStart: false)
+      } catch {
+        return Self(item: item, proposedDestination: target, detail: error.localizedDescription, blocksStart: true)
+      }
+    }
+  }
 }
 
 public struct TransferJob: Codable, Sendable, Identifiable {
@@ -245,6 +344,15 @@ public struct TransferConflict: Identifiable, Sendable {
       schedule()
     }
   }
+  public func mergePlan(for conflict: TransferConflict) async throws -> [TransferItem] {
+    guard self.conflict?.id == conflict.id, conflict.rules.contains(.merge),
+      let item = jobs.first(where: { $0.started == true && $0.state == .paused })?
+        .items.first(where: { $0.id == conflict.id })
+    else { throw problem("The folder collision changed. Review the current collision.") }
+    let worker = Task.detached { try mergeChildren(item, conflict: conflict) }
+    return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+  }
+
   public func decide(_ rule: CollisionRule, remaining: Bool) {
     guard let c = conflict, c.rules.contains(rule),
       let j = jobs.firstIndex(where: { $0.started == true && $0.state == .paused }),
@@ -343,7 +451,7 @@ public struct TransferConflict: Identifiable, Sendable {
           jobs[index()].state = .running
           item.destination = inspection.destination
           item.bytes = inspection.bytes
-          if item.operation == .duplicate, let destination = item.destination,
+          if let destination = item.destination,
             item.targetFolder == nil
           {
             item.targetFolder = try FileEvidence(
@@ -383,7 +491,7 @@ public struct TransferConflict: Identifiable, Sendable {
               if !save() { return }
               continue
             case .keepBoth:
-              let namingSource = item.operation == .archive ? c.destination : item.source
+              let namingSource = [.archive, .extract].contains(item.operation) ? c.destination : item.source
               item.destination = try duplicateURL(for: namingSource, beside: c.destination)
               item.approved = nil
             case .merge:
@@ -484,10 +592,21 @@ public struct TransferConflict: Identifiable, Sendable {
         }
         try FileManager.default.removeItem(at: staging.payload)
       }
-      if let inputs = item.archiveInputs {
+      if let member = item.archiveMember {
+        let before = try FileEvidence(item.source)
+        guard item.origin?.matches(before) == true else { throw problem("The archive changed. Open it again.") }
+        try Archive.extract(member, from: item.source, to: staging.payload, control: control)
+        guard try before.matches(FileEvidence(item.source)) else { throw problem("The archive changed during extraction.") }
+      } else if let members = item.archiveMembers {
+        let before = try FileEvidence(item.source)
+        guard item.origin?.matches(before) == true else { throw problem("The archive changed. Open it again.") }
+        try Archive.extract(members, from: item.source, to: staging.payload, control: control)
+        guard try before.matches(FileEvidence(item.source)) else { throw problem("The archive changed during extraction.") }
+      } else if let inputs = item.archiveInputs {
         try validateArchiveInputs(inputs)
         try Archive.build(inputs.map(\.url), at: staging.payload, control: control)
       } else {
+        try verifyReviewedSource(item)
         let before = try fingerprint(item.source)
         try transferCopy(item.source, staging.payload, control: control)
         try preserveHardLinks(from: item.source, in: staging.payload, control: control)
@@ -557,11 +676,22 @@ private func inspect(_ item: TransferItem) throws -> Inspection {
     }
     return result
   }
+  try verifyReviewedSource(item)
   let incoming = try FileEvidence(item.source)
-  guard let origin = item.origin, incoming.sameObject(as: origin) else {
+  guard let origin = item.origin,
+    (item.operation == .extract ? origin.matches(incoming) : incoming.sameObject(as: origin))
+  else {
     throw problem("The source at " + item.source.path + " changed. Stage the intended item again.")
   }
-  result.bytes = incoming.directory ? nil : incoming.size
+  result.bytes = item.archiveMember?.size ?? (incoming.directory ? nil : incoming.size)
+  if let members = item.archiveMembers {
+    guard !members.isEmpty else { throw problem("Select at least one archive entry.") }
+    result.bytes = try members.filter(\.extractable).reduce(0) { total, entry in
+      let (sum, overflow) = total.addingReportingOverflow(entry.size)
+      guard !overflow else { throw problem("The archive is too large to extract.") }
+      return sum
+    }
+  }
   if try needsCopy(item) { result.offline = try firstOffline([item.source]) }
   if item.operation == .duplicate { result.destination = try duplicateURL(for: item.source) }
   if let dst = result.destination {
@@ -593,7 +723,7 @@ private func inspect(_ item: TransferItem) throws -> Inspection {
         else {
           throw problem("The destination contains the source.")
         }
-        rules += [.replace, .older]
+        rules += item.operation == .extract ? [.replace] : [.replace, .older]
         if incoming.directory, existing.directory,
           (try? item.source.resourceValues(forKeys: [.isPackageKey]).isPackage) != true,
           (try? dst.resourceValues(forKeys: [.isPackageKey]).isPackage) != true
@@ -612,6 +742,14 @@ private func inspect(_ item: TransferItem) throws -> Inspection {
 private struct DestinationChanged: Error {}
 private struct NonemptyMergeSource: Error {}
 
+private func verifyReviewedSource(_ item: TransferItem) throws {
+  guard let expected = item.reviewedSource else { return }
+  guard try expected.matches(FileEvidence(item.source)),
+    try item.reviewedTree == nil || item.reviewedTree == fingerprint(item.source) else {
+    throw problem("This source changed after review. Stage it again: " + item.source.path)
+  }
+}
+
 private func verifyDestinationFolder(_ item: TransferItem) throws {
   guard let destination = item.destination, let expected = item.targetFolder else { return }
   let folder = destination.deletingLastPathComponent().resolvingSymlinksInPath()
@@ -625,7 +763,7 @@ private func verifyDestinationFolder(_ item: TransferItem) throws {
 }
 
 private func needsCopy(_ item: TransferItem) throws -> Bool {
-  if [.copy, .duplicate, .archive].contains(item.operation) { return true }
+  if [.copy, .duplicate, .archive, .extract].contains(item.operation) { return true }
   guard item.operation == .move, let destination = item.destination else { return false }
   return try FileEvidence(item.source).device
     != FileEvidence(destination.deletingLastPathComponent()).device
@@ -638,10 +776,19 @@ private func mergeChildren(_ item: TransferItem, conflict: TransferConflict) thr
     try conflict.tree == nil || fingerprint(conflict.destination) == conflict.tree
   else { throw DestinationChanged() }
   let children = try FileManager.default.contentsOfDirectory(atPath: item.source.path).sorted()
-  var result = children.map { name in
-    TransferItem(
+  try verifyReviewedSource(item)
+  var result = try children.map { name in
+    try Task.checkCancellation()
+    var child = TransferItem(
       item.operation, item.source.appendingPathComponent(name),
       to: conflict.destination.appendingPathComponent(name))
+    if item.reviewedSource != nil {
+      child.reviewedSource = try FileEvidence(child.source)
+      if child.reviewedSource?.directory == true, !isOffline(child.source) {
+        child.reviewedTree = try fingerprint(child.source)
+      }
+    }
+    return child
   }
   if item.operation == .move { result.append(TransferItem(.emptyFolder, item.source)) }
   return result
@@ -650,6 +797,7 @@ private func mergeChildren(_ item: TransferItem, conflict: TransferConflict) thr
 private func planWrites(_ item: TransferItem, replacement: TransferConflict?) throws
   -> [TransferWrite]
 {
+  try verifyReviewedSource(item)
   switch item.operation {
   case .file: return [try TransferWrite(.file(item.source), source: item.source)]
   case .folder: return [try TransferWrite(.folder(item.source), source: item.source)]
@@ -663,7 +811,7 @@ private func planWrites(_ item: TransferItem, replacement: TransferConflict?) th
       try TransferWrite(
         .trash(item.source), source: item.source, evidence: fingerprint(item.source))
     ]
-  case .move, .copy, .duplicate, .archive:
+  case .move, .copy, .duplicate, .archive, .extract:
     guard let destination = item.destination else { throw CocoaError(.fileWriteInvalidFileName) }
     try verifyDestinationFolder(item)
     guard try targetMatches(destination, expected: replacement?.existing) else {

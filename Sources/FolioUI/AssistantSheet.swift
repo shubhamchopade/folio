@@ -9,6 +9,7 @@ struct AssistantSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var prompt = ""
   @State private var runningTask: Task<Void, Never>?
+  @State private var runID: UUID?
   @State private var result: AgentResult?
   @State private var selectedActionIDs: Set<UUID> = []
   @State private var errorMessage: String?
@@ -32,29 +33,44 @@ struct AssistantSheet: View {
     let query = (text ?? prompt).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !query.isEmpty, availability.isAvailable else { return }
     prompt = query
+    run { try await SiriAgent.run(prompt: query, context: context) }
+  }
+
+  private func organize(_ workflow: LocalOrganizer) {
+    let scope = context
+    run {
+      let worker = Task.detached { try workflow.plan(in: scope) }
+      return try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+    }
+  }
+
+  private func run(_ action: @escaping () async throws -> AgentResult) {
+    cancelRun()
     errorMessage = nil
     result = nil
     selectedActionIDs = []
-
-    runningTask?.cancel()
+    let id = UUID()
+    runID = id
     runningTask = Task {
+      defer {
+        if runID == id { runningTask = nil; runID = nil }
+      }
       do {
-        let reply = try await SiriAgent.run(prompt: query, context: context)
-        guard !Task.isCancelled else { return }
+        let reply = try await action()
+        guard runID == id, !Task.isCancelled else { return }
         result = reply
         selectedActionIDs = Set(reply.plannedActions.map(\.id))
       } catch is CancellationError {
-        // User cancelled.
       } catch {
-        errorMessage = error.localizedDescription
+        if runID == id { errorMessage = error.localizedDescription }
       }
-      runningTask = nil
     }
   }
 
   private func cancelRun() {
     runningTask?.cancel()
     runningTask = nil
+    runID = nil
   }
 
   var body: some View {
@@ -77,14 +93,21 @@ struct AssistantSheet: View {
         }
       }
 
-      if result == nil && !isRunning && errorMessage == nil {
+      if !isRunning {
+        HStack(spacing: 8) {
+          ForEach(LocalOrganizer.allCases) { workflow in
+            Button(workflow.rawValue) { organize(workflow) }.controlSize(.small)
+          }
+        }
+      }
+      if result == nil && !isRunning && errorMessage == nil && availability.isAvailable {
         suggestionsView
       }
 
       if isRunning {
         HStack(spacing: 8) {
           ProgressView().controlSize(.small)
-          Text("Thinking on-device…")
+          Text("Preparing on-device…")
             .foregroundStyle(.secondary)
         }
         .padding(.vertical, 8)
@@ -103,7 +126,7 @@ struct AssistantSheet: View {
       Spacer(minLength: 0)
 
       HStack {
-        Text("On-device via Apple Intelligence · Changes require confirmation and support ⌘Z Undo")
+        Text("Plans stay on this Mac. Reviewed changes support ⌘Z.")
           .font(.caption)
           .foregroundStyle(.secondary)
         Spacer()
@@ -121,7 +144,7 @@ struct AssistantSheet: View {
 
   private var header: some View {
     HStack {
-      Label("Apple Intelligence", systemImage: "sparkles")
+      Label("File Organizer", systemImage: "sparkles")
         .font(.headline)
       Spacer()
       HStack(spacing: 6) {
@@ -240,7 +263,7 @@ struct AssistantSheet: View {
                 selectedActionIDs = []
               }
               .disabled(selectedActionIDs.isEmpty)
-              Button("Apply Selected") {
+              Button("Review Selected…") {
                 let chosen = result.plannedActions.filter { selectedActionIDs.contains($0.id) }
                 guard !chosen.isEmpty else { return }
                 onApply(chosen)
@@ -261,6 +284,12 @@ struct AssistantSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                   Text(action.summary)
                     .font(.callout)
+                  if let destination = action.destination {
+                    Text(previewPath(action.source) + " → " + previewPath(destination))
+                      .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                  } else if action.kind == .trash || action.kind == .createFolder {
+                    Text(previewPath(action.source)).font(.caption).foregroundStyle(.secondary)
+                  }
                   if let reason = action.reason, !reason.isEmpty {
                     Text(reason)
                       .font(.caption)

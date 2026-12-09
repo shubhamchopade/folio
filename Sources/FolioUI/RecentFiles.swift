@@ -53,8 +53,9 @@ struct RecentFiles: View {
           reveal(url)
         } label: {
           VStack(alignment: .leading) {
-            Text(url.lastPathComponent)
+            Text(url.lastPathComponent).lineLimit(1).truncationMode(.middle).help(url.path)
             Text(url.deletingLastPathComponent().path).font(.caption).foregroundStyle(.secondary)
+              .lineLimit(1).truncationMode(.middle).help(url.path)
           }
         }.buttonStyle(.plain)
       }.overlay {

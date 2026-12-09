@@ -3,6 +3,7 @@ import Foundation
 public struct Project: Identifiable, Sendable {
   public var id: URL { root }
   public let root: URL
+  public let repository: URL?
   public let name: String
   public let sources: [ProjectSource]
   public let aliases: [String]
@@ -189,8 +190,8 @@ public enum Projects {
       groups[key, default: []].append(location)
     }
 
-    var checkedWorktrees = Set<URL>()
-    for root in Array(groups.keys) where !checkedWorktrees.contains(root) {
+    var checkedWorktrees: [URL: URL] = [:]
+    for root in Array(groups.keys) where checkedWorktrees[root] == nil {
       try Task.checkCancellation()
       var gitDirectory: ObjCBool = false
       let marker = root.appendingPathComponent(".git")
@@ -203,7 +204,8 @@ public enum Projects {
         let worktree = canonical(URL(fileURLWithPath: String(field.dropFirst(9)), isDirectory: true))
         return hasGit(worktree) ? worktree : nil
       }
-      checkedWorktrees.formUnion(checkouts)
+      let repository = checkouts.first ?? root
+      for checkout in checkouts { checkedWorktrees[checkout] = repository }
       for worktree in checkouts where groups[worktree] == nil { groups[worktree] = [] }
     }
 
@@ -234,7 +236,7 @@ public enum Projects {
         ($0.activity ?? .distantPast) > ($1.activity ?? .distantPast)
       }.filter { seen.insert($0.id).inserted }
       return Project(
-        root: root, name: titles.first ?? root.lastPathComponent,
+        root: root, repository: status == nil ? nil : checkedWorktrees[root] ?? root, name: titles.first ?? root.lastPathComponent,
         sources: ProjectSource.allCases.filter { sources.contains($0) },
         aliases: Array(Set(titles)).sorted(), sessions: sessions,
         scripts: Array(Set(records.flatMap(\.scripts))).sorted(), available: available,
@@ -441,19 +443,63 @@ public enum Projects {
     return matches
   }
 
+  public static func repository(containing folder: URL) -> URL? {
+    var candidate = folder.standardizedFileURL
+    while candidate.path != "/" {
+      if hasGit(candidate) { return candidate }
+      candidate.deleteLastPathComponent()
+    }
+    return nil
+  }
+
+  public static func badges(in folder: URL) throws -> [String: String] {
+    guard let root = repository(containing: folder) else { return [:] }
+    let relative = folder.path == root.path ? "." : String(folder.path.dropFirst(root.path.count + 1))
+    let status = try git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", relative], root)
+    var badges: [String: String] = [:]
+    var fields = status.split(separator: "\0").makeIterator()
+    while let field = fields.next(), field.count > 3 {
+      let index = field[field.startIndex]
+      let worktree = field[field.index(after: field.startIndex)]
+      if index == "R" || index == "C" || worktree == "R" || worktree == "C" { _ = fields.next() }
+      let file = root.appendingPathComponent(String(field.dropFirst(3))).standardizedFileURL
+      let badge = String(index == " " ? worktree : index)
+      badges[file.path] = badge
+      var parent = file.deletingLastPathComponent()
+      while parent.path != folder.path, parent.path.hasPrefix(folder.path + "/") {
+        if badges[parent.path] == nil || (badges[parent.path] == "?" && badge != "?") {
+          badges[parent.path] = badge == "?" ? "?" : "M"
+        }
+        parent.deleteLastPathComponent()
+      }
+    }
+    return badges
+  }
+
+  public static func diff(_ file: URL) throws -> String {
+    guard let root = repository(containing: file.deletingLastPathComponent()) else {
+      return "No Git Changes · This file is outside a Git working tree."
+    }
+    return try diff(file, root: root)
+  }
+
   public static func diff(_ file: URL, in project: Project) throws -> String {
-    let root = project.root.path + "/"
+    try diff(file, root: project.root)
+  }
+
+  private static func diff(_ file: URL, root projectRoot: URL) throws -> String {
+    let root = projectRoot.path + "/"
     guard file.path.hasPrefix(root) else { throw CocoaError(.fileReadInvalidFileName) }
     let path = String(file.path.dropFirst(root.count))
     let args = ["--no-ext-diff", "--no-textconv", "--", path]
-    let staged = try git(["diff", "--cached"] + args, project.root)
-    let unstaged = try git(["diff"] + args, project.root)
+    let staged = try git(["diff", "--cached"] + args, projectRoot)
+    let unstaged = try git(["diff"] + args, projectRoot)
     let parts = [staged, unstaged].filter { !$0.isEmpty }
     if !parts.isEmpty {
       return String(parts.joined(separator: "\n").prefix(100000))
     }
     let untracked = try git(
-      ["ls-files", "--others", "--exclude-standard", "--", path], project.root)
+      ["ls-files", "--others", "--exclude-standard", "--", path], projectRoot)
     if !untracked.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       let handle = try? FileHandle(forReadingFrom: file)
     {
@@ -475,6 +521,54 @@ public enum Projects {
     public let name: String
     public let directory: URL?
   }
+  public struct ProjectPort: Identifiable, Sendable {
+    public var id: String { "\(pid):\(port)" }
+    public let pid: Int
+    public let port: Int
+    public let name: String
+    public let directory: URL
+    public let project: URL
+  }
+
+  public static func activePorts(in roots: [URL]) throws -> [ProjectPort] {
+    guard !roots.isEmpty else { return [] }
+    let system = URL(fileURLWithPath: "/")
+    let output = try run("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F0pcn"], at: system,
+      accepted: [0, 1])
+    var listeners: [Int: (name: String, ports: Set<Int>)] = [:]
+    var pid: Int?
+    for token in output.split(separator: "\0") {
+      let field = token.drop(while: { $0 == "\n" })
+      switch field.first {
+      case "p": pid = Int(field.dropFirst())
+      case "c":
+        if let pid { listeners[pid] = (String(field.dropFirst()), []) }
+      case "n":
+        if let pid, let last = field.split(separator: ":").last, let port = Int(last) {
+          listeners[pid]?.ports.insert(port)
+        }
+      default: break
+      }
+    }
+    let prefixes = roots.map { (url: $0, path: $0.resolvingSymlinksInPath().standardizedFileURL.path) }
+      .sorted { $0.path.count > $1.path.count }
+    var results: [ProjectPort] = []
+    for (pid, listener) in listeners where !listener.ports.isEmpty {
+      try Task.checkCancellation()
+      let cwd = try run("/usr/sbin/lsof", ["-a", "-p", String(pid), "-d", "cwd", "-F0n"], at: system,
+        accepted: [0, 1])
+      guard let value = cwd.split(separator: "\0").map({ $0.drop(while: { $0 == "\n" }) })
+        .first(where: { $0.hasPrefix("n/") }) else { continue }
+      let directory = URL(fileURLWithPath: String(value.dropFirst()), isDirectory: true)
+      let path = directory.resolvingSymlinksInPath().standardizedFileURL.path
+      guard let root = prefixes.first(where: { path == $0.path || path.hasPrefix($0.path + "/") }) else { continue }
+      for port in listener.ports {
+        results.append(ProjectPort(pid: pid, port: port, name: listener.name, directory: directory, project: root.url))
+      }
+    }
+    return results.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
+  }
+
   public static func listeners(_ port: Int) throws -> [Listener] {
     guard (1...65535).contains(port) else {
       throw NSError(

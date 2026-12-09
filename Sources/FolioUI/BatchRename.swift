@@ -53,10 +53,12 @@ struct BatchRename: View {
       case .success(let destinations):
         List(sources.indices, id: \.self) { i in
           HStack {
-            Text(sources[i].lastPathComponent)
+            Text(sources[i].lastPathComponent).lineLimit(1).truncationMode(.middle)
+              .help(sources[i].path)
             Spacer()
             Image(systemName: "arrow.right")
-            Text(destinations[i].lastPathComponent)
+            Text(destinations[i].lastPathComponent).lineLimit(1).truncationMode(.middle)
+              .help(destinations[i].path)
           }
         }
         Button("Rename") {

@@ -37,7 +37,9 @@ struct DropShelf: View {
   @Binding var entries: [ShelfReference]
   let perform: ([URL], String) -> Void
   let failure: (String) -> Void
-  @State private var selected = Set<UUID>()
+  @Binding var selected: Set<UUID>
+  let activate: () -> Void
+  let fileCommands: (Set<URL>) -> [PaletteItem]
 
   private var subset: [ShelfReference] {
     let valid = selected.intersection(entries.map(\.id))
@@ -94,7 +96,13 @@ struct DropShelf: View {
           }.tag(entry.id)
             .itemProvider { resolved.map { NSItemProvider(object: $0 as NSURL) } }
         }
-      }.frame(minHeight: 68, idealHeight: 100, maxHeight: 130)
+      }
+      .contextMenu(forSelectionType: UUID.self) { ids in
+        let urls = Set(entries.filter { ids.contains($0.id) }.compactMap { try? $0.resolve() })
+        ForEach(fileCommands(urls)) { Button($0.title, action: $0.action) }
+      }
+      .onChange(of: selected) { activate() }
+      .frame(minHeight: 68, idealHeight: 100, maxHeight: 130)
     }.padding(8)
   }
 }

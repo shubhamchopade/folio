@@ -48,6 +48,49 @@ public enum FolderScan {
     return skipped
   }
 
+  public struct MetadataReport: Sendable {
+    public let urls: [URL]
+    public let skipped: Int
+    public let capped: Bool
+  }
+
+  public static func metadata(in root: URL, recursive: Bool, hidden: Bool, limit: Int,
+    matching: (URL, URLResourceValues) -> Bool
+  ) throws -> MetadataReport {
+    let keys = metadataKeys.union([.tagNamesKey, .isRegularFileKey])
+    var pending = [root]
+    var matches: [URL] = []
+    var skipped = 0
+    guard !isOffline(root, values: try root.resourceValues(forKeys: keys)) else {
+      throw problem("Folder is offline: " + root.path)
+    }
+    while let folder = pending.popLast() {
+      try Task.checkCancellation()
+      let urls: [URL]
+      do {
+        urls = try FileManager.default.contentsOfDirectory(at: folder,
+          includingPropertiesForKeys: Array(keys), options: hidden ? [] : [.skipsHiddenFiles])
+      } catch {
+        if folder == root { throw error }
+        skipped += 1
+        continue
+      }
+      for url in urls {
+        try Task.checkCancellation()
+        guard let values = try? url.resourceValues(forKeys: keys) else { skipped += 1; continue }
+        if matching(url, values) {
+          if matches.count == limit { return MetadataReport(urls: matches, skipped: skipped, capped: true) }
+          matches.append(url)
+        }
+        if recursive, values.isDirectory == true, values.isPackage != true, values.isSymbolicLink != true {
+          if isOffline(url, values: values) { skipped += 1 }
+          else { pending.append(url) }
+        }
+      }
+    }
+    return MetadataReport(urls: matches, skipped: skipped, capped: false)
+  }
+
   public static func bytes(in root: URL) throws -> Int64 {
     try size(in: root).bytes
   }

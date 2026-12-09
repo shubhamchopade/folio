@@ -4,6 +4,16 @@ import SwiftUI
 struct TransferPanel: View {
   let queue: TransferQueue
   @State private var apply = false
+  @State private var mergePlan: MergeRequest?
+  @State private var preparingMerge = false
+  @State private var mergeError: String?
+
+  private struct MergeRequest: Identifiable {
+    let conflict: TransferConflict
+    let items: [TransferItem]
+    let remaining: Bool
+    var id: UUID { conflict.id }
+  }
 
   var body: some View {
     VStack(alignment: .leading) {
@@ -25,7 +35,20 @@ struct TransferPanel: View {
           jobRow(job)
         }
       }.frame(minHeight: 90, idealHeight: 140, maxHeight: 200)
-    }.padding(.horizontal)
+    }
+    .padding(.horizontal)
+    .sheet(item: $mergePlan) { request in
+      TransferReview(title: "Merge Folders", items: request.items) { _ in
+        mergePlan = nil
+        guard let active = queue.conflict, active.id == request.id,
+          active.existing == request.conflict.existing, active.incoming == request.conflict.incoming
+        else { return }
+        queue.decide(.merge, remaining: request.remaining)
+      }
+    }
+    .alert("Merge Preview Unavailable", isPresented: Binding(
+      get: { mergeError != nil }, set: { if !$0 { mergeError = nil } }
+    )) { Button("OK") { mergeError = nil } } message: { Text(mergeError ?? "") }
   }
 
   private func collision(_ conflict: TransferConflict) -> some View {
@@ -35,14 +58,35 @@ struct TransferPanel: View {
       conflictDetails("Existing", conflict.destination, conflict.existing)
       Toggle("Apply choice to remaining collisions of this type", isOn: $apply)
       HStack {
+        if preparingMerge { ProgressView().controlSize(.small).accessibilityLabel("Preparing merge") }
         ForEach(conflict.rules, id: \.self) { rule in
-          Button(rule.rawValue) {
-            queue.decide(rule, remaining: apply)
-            apply = false
-          }
+          Button(rule == .merge ? "Review Merge…" : rule.rawValue) {
+            if rule == .merge { reviewMerge(conflict) }
+            else { queue.decide(rule, remaining: apply); apply = false }
+          }.disabled(preparingMerge)
         }
       }
     }.id(conflict.id)
+  }
+
+  private func reviewMerge(_ conflict: TransferConflict) {
+    let remaining = apply
+    preparingMerge = true
+    Task {
+      defer { preparingMerge = false }
+      do {
+        let items = try await queue.mergePlan(for: conflict)
+        guard queue.conflict?.id == conflict.id else { return }
+        if items.isEmpty {
+          queue.decide(.merge, remaining: remaining)
+        } else {
+          mergePlan = MergeRequest(conflict: conflict, items: items, remaining: remaining)
+        }
+        apply = false
+      } catch {
+        mergeError = error.localizedDescription
+      }
+    }
   }
 
   private func conflictDetails(_ label: String, _ url: URL, _ info: FileEvidence) -> some View {
@@ -57,6 +101,9 @@ struct TransferPanel: View {
     VStack(alignment: .leading) {
       ForEach(item.sources, id: \.self) { source in
         Text(item.operation.rawValue.capitalized + " " + source.path)
+        if let member = item.archiveMember {
+          Text(member.path.joined(separator: "/")).foregroundStyle(.secondary)
+        }
       }
       if let dst = item.destination { Text("To " + dst.path) }
       Text(item.state.rawValue.capitalized + (item.note.map { " · " + $0 } ?? ""))
